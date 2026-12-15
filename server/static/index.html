@@ -106,6 +106,9 @@
       <button id="pause">Pause</button>
       <button id="recenter">Recenter view</button>
     </div>
+    <div class="row" style="margin-top:8px">
+      <button id="follow">👁 Phone's view: off</button>
+    </div>
   </div>
 
   <div>
@@ -120,7 +123,11 @@
       <label for="voxel">Detail</label>
       <select id="voxel"></select>
     </div>
-    <div class="small" style="margin-top:4px">Set "Farthest" just past your object so the table and background turn gray. Detail changes apply when you clear the scan.</div>
+    <div class="row" style="margin-top:8px">
+      <label class="chk"><input type="checkbox" id="bg" checked> Track using the room too</label>
+    </div>
+    <div class="slider" id="reachRow" style="margin-top:4px"><label for="reach">Room reach</label><span id="reachV"></span><input id="reach" type="range" min="40" max="200" step="5"></div>
+    <div class="small" style="margin-top:4px">"Farthest" decides what ends up in the scan. With room tracking on, the desk and background out to "Room reach" are still used to keep track of the phone, which makes losing it much rarer. Turn it off if the background moves (people, or scanning your own head). Detail and room tracking changes apply when you clear the scan.</div>
   </div>
 
   <div>
@@ -219,10 +226,49 @@ function resize() {
   renderer.setSize(w, h); camera.aspect = w / Math.max(h, 1); camera.updateProjectionMatrix();
 }
 new ResizeObserver(resize).observe(view); resize();
-(function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, camera); })();
+// "Phone's view": the 3D camera rides along with the phone so the model moves as you move it.
+let follow = false, phoneK = null;
+const flip = new THREE.Matrix4().makeRotationX(Math.PI);   // phone camera looks +z with y down; three.js looks -z with y up
+const followM = new THREE.Matrix4();
+function updateFollow() {
+  if (!follow) return;
+  world.updateMatrixWorld(true);
+  // roll the same way as the viewfinder so both show the scene the same way up
+  const roll = new THREE.Matrix4().makeRotationZ((manualRot ?? autoRot ?? 90) * Math.PI / 180);
+  followM.multiplyMatrices(world.matrixWorld, phone.matrix).multiply(flip).multiply(roll);
+  camera.matrixAutoUpdate = false;
+  camera.matrix.copy(followM);
+  camera.matrixWorld.copy(followM);
+  camera.matrixWorldInverse.copy(followM).invert();
+}
+function setFollow(on) {
+  follow = on;
+  $('follow').textContent = `👁 Phone's view: ${on ? 'on' : 'off'}`;
+  $('follow').classList.toggle('primary', on);
+  controls.enabled = !on;
+  phone.visible = !on;
+  if (on && phoneK) {
+    const [fx, fy, w, h] = phoneK;
+    camera.fov = 2 * Math.atan(h / 2 / fy) * 180 / Math.PI;
+    camera.near = 0.01; camera.far = 20;
+  } else if (!on) {
+    camera.matrixAutoUpdate = true;
+    camera.fov = 50;
+    camera.matrix.decompose(camera.position, camera.quaternion, camera.scale);
+    fitView();
+  }
+  camera.updateProjectionMatrix();
+}
+$('follow').onclick = () => setFollow(!follow);
+
+(function loop() {
+  requestAnimationFrame(loop);
+  if (follow) updateFollow(); else controls.update();
+  renderer.render(scene, camera);
+})();
 
 function fitView() {
-  if (!geom.attributes.position) return;
+  if (!geom.attributes.position || follow) return;
   world.updateMatrixWorld(true);
   geom.computeBoundingSphere();
   const s = geom.boundingSphere; if (!s || !isFinite(s.radius) || s.radius === 0) return;
@@ -314,20 +360,28 @@ function fillSettings() {
   const m = $('mode').value, p = settings[m], [lo, hi] = RANGES[m];
   for (const id of ['dmin', 'dmax']) { $(id).min = lo; $(id).max = hi; $(id).step = m === 'lidar' ? 5 : 1; }
   $('dmin').value = Math.round(p.depth_min * 100); $('dmax').value = Math.round(p.depth_max * 100);
+  $('bg').checked = !!p.background; $('reach').value = Math.round(p.track_max * 100);
+  $('bg').disabled = m === 'lidar'; $('reachRow').style.opacity = p.background ? 1 : 0.4;
   $('voxel').innerHTML = VOXELS[m].map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
   $('voxel').value = String(p.voxel);
   if (!$('voxel').value) $('voxel').selectedIndex = 1;
   labels();
 }
-function labels() { $('dminV').textContent = $('dmin').value + ' cm'; $('dmaxV').textContent = $('dmax').value + ' cm'; }
+function labels() {
+  $('dminV').textContent = $('dmin').value + ' cm'; $('dmaxV').textContent = $('dmax').value + ' cm';
+  $('reachV').textContent = $('reach').value + ' cm';
+}
 function pushSettings() {
   labels();
   clearTimeout(sendTimer);
   sendTimer = setTimeout(() => send({ cmd: 'settings', mode: $('mode').value, values: {
-    depth_min: $('dmin').value / 100, depth_max: $('dmax').value / 100, voxel: parseFloat($('voxel').value) } }), 150);
+    depth_min: $('dmin').value / 100, depth_max: $('dmax').value / 100, voxel: parseFloat($('voxel').value),
+    background: $('bg').checked ? 1 : 0, track_max: $('reach').value / 100 } }), 150);
 }
 $('dmin').oninput = $('dmax').oninput = pushSettings;
 $('voxel').onchange = pushSettings;
+$('reach').oninput = pushSettings;
+$('bg').onchange = () => { $('reachRow').style.opacity = $('bg').checked ? 1 : 0.4; pushSettings(); };
 $('mode').onchange = () => { modeTouched = true; fillSettings(); };
 $('up').onchange = () => send({ cmd: 'up', value: $('up').value });
 
@@ -384,6 +438,7 @@ function setStatus(s) {
   drawAim(t === 'lost' ? s.aim : null);
 
   autoRot = s.imgRot ?? null; applyRot();
+  if (s.K) { const changed = !phoneK || phoneK.join() !== s.K.join(); phoneK = s.K; if (follow && changed) setFollow(true); }
   if (s.up) setUp(s.up);
   if (s.pose) { phone.matrix.fromArray(s.pose); phone.material.color.set(t === 'lost' ? 0xff5d5d : 0x4da3ff); }
   goodPhone.visible = t === 'lost' && !!s.goodPose;
@@ -395,6 +450,7 @@ function setStatus(s) {
     ['Processed', `${s.fps} fps · ${s.ms} ms/frame`],
     ['Skipped (server busy)', String(s.serverDropped)],
     ['Gyro', s.calib || '—'],
+    ['Saved viewpoints', String(s.keyframes ?? 0)],
     ['Phone turning', `${s.speed || 0}°/s`],
   ];
   $('stats').innerHTML = rows.map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join('');

@@ -66,9 +66,18 @@ start using the phone's cellular data for everything.
   depth camera (the Gyro line in the viewer counts to 10; tilt up and down as well as side to
   side). It's saved, and after that the gyro predicts motion, recovers lost tracking, and works
   out which way is up.
+- **Room tracking:** besides the fine object model, the server keeps a coarse model of the desk
+  and background (out to "Room reach") and tracks the phone against that, so there's much more
+  to lock onto. "Farthest" still decides what ends up in your export. Turn it off if the
+  background moves.
+- **Getting tracking back:** point the phone at any part you've already scanned and hold it
+  steady for a moment. The server tries the gyro's guess, then saved viewpoints facing the same
+  way, then searches the whole model. The log says which one worked.
 - **Viewfinder:** toggle the camera, the depth (red near, blue far, gray ignored) and the cyan
   model overlay. When tracking is lost, follow the red arrow and line the live view up with the
   cyan model.
+- **Phone's view:** makes the 3D view ride along with the phone, so the model moves as you move
+  the phone. Turn it off to orbit with the mouse again.
 - **LiDAR (back):** bigger things. ARKit tracks the phone, so it's more forgiving, but less detailed.
 - Drag **Farthest** until the background turns gray in the depth view.
 - Matte surfaces scan best. Glass, mirrors and shiny metal won't show up; a dusting of

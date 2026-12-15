@@ -3,8 +3,17 @@
 Fuses depth frames from the phone into a TSDF voxel volume with Open3D.
 
 TrueDepth frames carry no camera pose, so each frame is tracked against the
-model built so far (frame-to-model ICP). The phone also sends its gyro
-attitude. The first time you scan, GyroCalibrator works out how the gyro's axes
+model built so far (frame-to-model ICP). Two volumes are kept:
+  - the object volume: fine (2 mm), only within the scan range; this is what you export
+  - the room volume: coarse (1 cm), out to ~1.2 m, including the desk and whatever is
+    behind the object. Tracking runs against this one, so there is far more
+    still geometry to lock onto, then the pose is refined against the object volume.
+When tracking is lost it tries, in order: the gyro's prediction, the last good pose,
+keyframes (poses saved as you scanned) that face the same way the gyro says the
+phone faces, and every few frames a global search (FPFH features + RANSAC) of the
+whole room model. So you can pick tracking back up from any spot you already scanned.
+
+The phone also sends its gyro attitude. The first time you scan, GyroCalibrator works out how the gyro's axes
 line up with the depth camera's by comparing gyro rotations with ICP rotations,
 then saves that to calib.json. After that the gyro:
   - predicts each new pose, so ICP starts close to the answer
@@ -34,13 +43,16 @@ PRESETS = {
     "truedepth": {
         "voxel": 0.002,       # 2 mm voxels (the iPhone 13 TrueDepth is noisier than that anyway)
         "block_res": 8,
-        "block_count": 30000,
+        "block_count": 20000,
         "depth_min": 0.10,
         "depth_max": 0.60,    # ignore anything farther than this (background)
         "trunc": 4.0,         # truncation distance, in voxels
         "odo_thr": 0.01,      # max point distance for ICP correspondences
         "min_fitness": 0.6,   # share of overlapping pixels whose depth must agree with the model
         "max_jump": 0.03,     # a correction bigger than this counts as lost
+        "background": 1.0,    # 1 = also track against the room behind/around the object
+        "track_max": 1.2,     # how far the room volume reaches
+        "room_voxel": 0.01,
     },
     "lidar": {
         "voxel": 0.01,        # 1 cm voxels
@@ -52,6 +64,9 @@ PRESETS = {
         "odo_thr": 0.07,
         "min_fitness": 0.0,
         "max_jump": 1.0,
+        "background": 0.0,    # ARKit tracks LiDAR scans itself
+        "track_max": 3.0,
+        "room_voxel": 0.02,
     },
 }
 
@@ -204,37 +219,123 @@ class GyroCalibrator:
         return f"learning {min(self.n, self.NEEDED)}/{self.NEEDED}"
 
 
+class Volume:
+    """One TSDF volume plus the Open3D frames used to feed and render it."""
+
+    def __init__(self, voxel, block_res, block_count, K, w, h, trunc):
+        dev = o3c.Device("CPU:0")
+        Kt = o3c.Tensor(np.asarray(K, dtype=np.float64))
+        self.voxel = voxel
+        self.trunc = trunc
+        self.model = o3d.t.pipelines.slam.Model(voxel, int(block_res), int(block_count),
+                                                o3c.Tensor(np.eye(4)), dev)
+        self.input = o3d.t.pipelines.slam.Frame(h, w, Kt, dev)
+        self.ray = o3d.t.pipelines.slam.Frame(h, w, Kt, dev)
+        self.shape = (h, w)
+        self.integrated = 0
+        self.ray_pose = None
+        self.ray_valid = np.zeros(self.shape, bool)
+        self.depth = np.zeros(self.shape, np.uint16)
+        self.valid = np.zeros(self.shape, bool)
+        self.n_valid = 0
+        self.cloud = None            # cached point cloud + features for global relocalization
+        self.cloud_at = -1
+
+    def set_input(self, d, rgb):
+        self.depth = d
+        self.valid = d > 0
+        self.n_valid = int(np.count_nonzero(self.valid))
+        self.input.set_data_from_image("depth", o3d.t.geometry.Image(o3c.Tensor(d)))
+        self.input.set_data_from_image("color", o3d.t.geometry.Image(o3c.Tensor(rgb)))
+
+    def integrate(self, T, scale, dmax):
+        self.model.update_frame_pose(self.integrated, o3c.Tensor(T))
+        self.model.integrate(self.input, scale, dmax, self.trunc)
+        self.integrated += 1
+
+    def raycast(self, T, scale, dmin, dmax):
+        if self.integrated == 0:   # empty model: nothing to render (Open3D errors out)
+            self.ray_pose = None
+            self.ray_valid = np.zeros(self.shape, bool)
+            return
+        self.model.update_frame_pose(self.integrated, o3c.Tensor(T))
+        self.model.synthesize_model_frame(self.ray, scale, dmin, dmax, self.trunc, False)
+        self.ray_pose = T.copy()
+        self.ray_valid = self.ray_depth() > 0
+
+    def ray_depth(self):
+        return self.ray.get_data("depth").cpu().numpy()[..., 0]
+
+    def icp(self, scale, dmax, thr):
+        """Frame-to-model ICP against the current raycast. Returns delta or None.
+
+        Open3D runs it coarse-to-fine on an image pyramid. With little in view the
+        coarsest level can have too few points ("singular 6x6 system"), so retry
+        with fewer levels before giving up."""
+        C = o3d.t.pipelines.odometry.OdometryConvergenceCriteria
+        levels = ([[C(10), C(5), C(3)], [C(10), C(5)], [C(15)]] if self.shape[1] >= 640
+                  else [[C(10), C(5)], [C(15)]])
+        for crit in levels:
+            try:
+                res = self.model.track_frame_to_model(
+                    self.input, self.ray, scale, dmax, thr,
+                    o3d.t.pipelines.odometry.Method.PointToPlane, crit)
+                return res.transformation.cpu().numpy()
+            except Exception:
+                continue
+        return None
+
+    def agreement(self, T, scale, dmin, dmax, tol_min):
+        """Render the model from T and compare with this frame's depth.
+
+        match: share of pixels (where both have a surface) whose depths agree within
+               the sensor's noise. coverage: share of this frame the model covers.
+        We do this ourselves instead of trusting Open3D's ICP fitness, which sits
+        around 0.4 on the iPhone 13's noisy TrueDepth even when aligned."""
+        self.raycast(T, scale, dmin, dmax)
+        both = self.ray_valid & self.valid
+        n_both = int(np.count_nonzero(both))
+        if n_both < 200:
+            return 0.0, n_both / max(self.n_valid, 1)
+        din = self.depth[both].astype(np.float32) / scale
+        diff = np.abs(din - self.ray_depth()[both] / scale)
+        tol = np.maximum(tol_min, 0.025 * din)
+        return float(np.count_nonzero(diff < tol)) / n_both, n_both / max(self.n_valid, 1)
+
+
 class Reconstructor:
     def __init__(self, calib_path):
         self.lock = threading.RLock()
         self.overrides = {"truedepth": {}, "lidar": {}}
         self.paused = False
         self.up_choice = "auto"
-        # "plane" is depth-only ICP. "hybrid" adds the color image; in theory it helps on
-        # flat scenes, but on recorded iPhone scans it tracked far worse, so it's off.
-        self.method = os.environ.get("DEPTHSCAN_ICP", "plane")
         self.gyro = GyroCalibrator(calib_path)
         self._clear()
 
     # ---------- setup ----------
 
     def _clear(self):
-        self.model = None
+        self.fine = None              # object volume (exported)
+        self.room = None              # coarse volume for tracking (may be the same object)
         self.mode = None
         self.shape = None
-        self.frame_id = 0
         self.T = np.eye(4)            # current best guess of the camera pose (camera -> world)
         self.T_good = np.eye(4)       # last pose where tracking worked
         self.A_good = None            # gyro attitude at that pose
-        self.ray_pose = None          # pose the raycast frame was rendered from
+        self.keyframes = []           # [(T, A)] spread over the scan, for relocalizing
         self.lidar_t0 = None
+        self.t_good = None
+        self.t_now = 0.0
+        self.R_gyro = None
         self.pivot_depth = 0.3        # typical distance to what you're scanning
         self.up_sum = np.zeros(3)
         self.ghost = None
         self.lost_run = 0
+        self.kf_cursor = 0
         self.stats = {"frames": 0, "integrated": 0, "lost": 0, "recovered": 0,
                       "tracking": "waiting", "fitness": 0.0, "fps": 0.0, "ms": 0,
-                      "mode": None, "aim": None, "speed": 0, "imgRot": None}
+                      "mode": None, "aim": None, "speed": 0, "imgRot": None,
+                      "keyframes": 0, "how": None}
         self._times = []
 
     def params(self, mode=None):
@@ -242,6 +343,12 @@ class Reconstructor:
         p = dict(PRESETS[mode])
         p.update(self.overrides.get(mode, {}))
         return p
+
+    def phone_range(self, mode):
+        """Depth range the phone should send: the object range, or out to the room's reach."""
+        p = self.params(mode)
+        hi = max(p["depth_max"], p["track_max"]) if p["background"] else p["depth_max"]
+        return [p["depth_min"], hi]
 
     def reset(self):
         with self.lock:
@@ -251,8 +358,9 @@ class Reconstructor:
                 self.gyro.restart()
 
     def set_settings(self, mode, values):
-        """Live settings from the viewer. voxel changes apply on the next reset."""
-        allowed = {"voxel", "depth_min", "depth_max", "min_fitness", "max_jump", "odo_thr"}
+        """Live settings from the viewer. voxel and background changes apply on the next reset."""
+        allowed = {"voxel", "depth_min", "depth_max", "min_fitness", "max_jump", "odo_thr",
+                   "background", "track_max"}
         with self.lock:
             for k, v in values.items():
                 if k in allowed and v is not None:
@@ -260,16 +368,25 @@ class Reconstructor:
 
     def _configure(self, mode, w, h, K):
         p = self.params(mode)
-        dev = o3c.Device("CPU:0")
         self.K = np.asarray(K, dtype=np.float64)
-        Kt = o3c.Tensor(self.K)
-        self.model = o3d.t.pipelines.slam.Model(
-            p["voxel"], int(p["block_res"]), int(p["block_count"]), o3c.Tensor(np.eye(4)), dev)
-        self.input_frame = o3d.t.pipelines.slam.Frame(h, w, Kt, dev)
-        self.raycast_frame = o3d.t.pipelines.slam.Frame(h, w, Kt, dev)
+        self.fine = Volume(p["voxel"], p["block_res"], p["block_count"], K, w, h, p["trunc"])
+        if p["background"]:
+            self.room = Volume(p["room_voxel"], 8, 12000, K, w, h, 4.0)
+        else:
+            self.room = self.fine
         self.mode = mode
         self.shape = (h, w)
         self.stats["mode"] = mode
+
+    @property
+    def separate_room(self):
+        return self.room is not self.fine
+
+    def _room_range(self, p):
+        return p["depth_min"], (max(p["depth_max"], p["track_max"]) if self.separate_room else p["depth_max"])
+
+    def _room_tol(self):
+        return 0.015 if self.separate_room else 0.006
 
     # ---------- per frame ----------
 
@@ -280,8 +397,8 @@ class Reconstructor:
             mode = header.get("mode", "truedepth")
             h, w = depth_u16.shape
             K = [[header["fx"], 0, header["cx"]], [0, header["fy"], header["cy"]], [0, 0, 1]]
-            if self.model is None or self.mode != mode or self.shape != (h, w):
-                if self.model is not None:
+            if self.fine is None or self.mode != mode or self.shape != (h, w):
+                if self.fine is not None:
                     self._clear()
                 self._configure(mode, w, h, K)
 
@@ -291,52 +408,67 @@ class Reconstructor:
             A = quat_to_R(imu["q"]) if "q" in imu else None
             g_dev = np.asarray(imu["g"], float) if "g" in imu else None
             self.stats["speed"] = round(math.degrees(float(imu.get("rate", 0.0))))
-
-            # Throw away depth outside the working range before anything else.
-            d = depth_u16.copy()
-            d[(d < p["depth_min"] * scale) | (d > p["depth_max"] * scale)] = 0
-            self.input_depth = d
-            self.input_valid = d > 0
-            valid = int(np.count_nonzero(self.input_valid))
-            self.valid_frac = valid / d.size
             self.stats["frames"] += 1
-            if valid < 500:
+            self.stats["how"] = None
+            self.t_now = float(header.get("t", 0.0))
+            self.R_gyro = self._gyro_rotation(A)
+
+            # Object depth: just the scan range. Room depth: out to the room volume's reach.
+            rgb = np.ascontiguousarray(rgb)
+            d_obj = depth_u16.copy()
+            d_obj[(d_obj < p["depth_min"] * scale) | (d_obj > p["depth_max"] * scale)] = 0
+            lo, hi = self._room_range(p)
+            if self.separate_room:
+                d_room = depth_u16.copy()
+                d_room[(d_room < lo * scale) | (d_room > hi * scale)] = 0
+            else:
+                d_room = d_obj
+            n_room = int(np.count_nonzero(d_room))
+            n_obj = int(np.count_nonzero(d_obj))
+            self.valid_frac = n_obj / d_obj.size
+            if n_room < 500:
                 self.stats["tracking"] = "nothing in range"
                 self._finish(t_start)
                 return dict(self.stats)
-
-            self.input_frame.set_data_from_image("depth", o3d.t.geometry.Image(o3c.Tensor(d)))
-            self.input_frame.set_data_from_image(
-                "color", o3d.t.geometry.Image(o3c.Tensor(np.ascontiguousarray(rgb))))
+            self.fine.set_input(d_obj, rgb)
+            if self.separate_room:
+                self.room.set_input(d_room, rgb)
 
             if mode == "lidar":
                 ok, T = self._lidar_pose(header)
             else:
-                ok, T = self._track(p, scale, A)
+                ok, T = self._track(p, scale, A, depth_u16)
 
             if ok:
                 if self.stats["tracking"] == "lost":
                     self.stats["recovered"] += 1
                 self.lost_run = 0
+                if mode == "truedepth" and self.separate_room:
+                    T = self._refine(T, p, scale, n_obj)
                 self.T = T
                 self.T_good = T
                 self.A_good = A
-                self.pivot_depth = float(np.median(d[d > 0])) / scale
+                self.t_good = self.t_now
+                if n_obj:
+                    self.pivot_depth = float(np.median(d_obj[d_obj > 0])) / scale
                 self.stats["tracking"] = "paused" if self.paused else "ok"
                 self.stats["aim"] = None
                 if mode == "truedepth" and A is not None and self.gyro.add(T[:3, :3], A):
                     self.stats["calibratedNow"] = True
-                if not self.paused or self.stats["integrated"] == 0:
-                    self._set_pose(T)
-                    self.model.integrate(self.input_frame, scale, p["depth_max"], p["trunc"])
-                    self.frame_id += 1
+                first = self.room.integrated == 0
+                if not self.paused or first:
+                    if n_obj >= 500 or not self.separate_room:
+                        self.fine.integrate(T, scale, p["depth_max"])
+                    if self.separate_room:
+                        self.room.integrate(T, scale, hi)
                     self.stats["integrated"] += 1
-                # Tracking already rendered the model from T to check the match. Raycasting
+                    self._keyframe(T, A)
+                # Tracking already rendered the room from T to check the match. Raycasting
                 # is the slowest step, so only re-render to pick up the newly added frame
-                # every few frames (and for LiDAR, which skips that check).
-                if mode == "lidar" or self.ray_pose is None or self.stats["integrated"] % 4 == 1 \
-                        or not np.allclose(T, self.ray_pose, atol=1e-6):
-                    self._raycast(T, p, scale)
+                # every few frames (and always for LiDAR, which skips that check).
+                if (mode == "lidar" or self.room.ray_pose is None or self.stats["integrated"] % 4 == 1
+                        or not np.allclose(T, self.room.ray_pose, atol=1e-6)):
+                    self.room.raycast(T, scale, lo, hi)
             else:
                 self.stats["lost"] += 1
                 self.stats["tracking"] = "lost"
@@ -354,24 +486,11 @@ class Reconstructor:
                     self._finish(t_start)
                     return dict(self.stats)
 
+            self.stats["keyframes"] = len(self.keyframes)
             self._update_up(mode, g_dev)
             self.ghost = self._ghost_image(scale)
             self._finish(t_start)
             return dict(self.stats)
-
-    def _set_pose(self, T):
-        self.model.update_frame_pose(self.frame_id, o3c.Tensor(T))
-
-    def _raycast(self, T, p, scale):
-        if self.stats["integrated"] == 0:   # empty model: nothing to render (Open3D errors out)
-            self.ray_pose = None
-            self.ray_valid = np.zeros(self.shape, bool)
-            return
-        self._set_pose(T)
-        self.model.synthesize_model_frame(
-            self.raycast_frame, scale, p["depth_min"], p["depth_max"], p["trunc"], self.method == "hybrid")
-        self.ray_pose = T.copy()
-        self.ray_valid = self.raycast_frame.get_data("depth").cpu().numpy()[..., 0] > 0
 
     def _lidar_pose(self, header):
         pose = header.get("pose")
@@ -384,108 +503,188 @@ class Reconstructor:
         T[:3, 3] -= self.lidar_t0
         return True, T
 
-    def _guesses(self, A):
-        """Candidate poses to start ICP from, best first.
+    # ---------- tracking ----------
 
-        With the gyro we know how the phone turned since the last good frame,
-        but not how far it moved. When scanning an object you mostly orbit it,
-        so the first guess swings the camera around the point it was looking
-        at; the second keeps the position and only turns; the last is simply
-        the last good pose."""
-        out = []
+    def _gyro_rotation(self, A):
+        """Camera rotation now (world frame) according to the gyro, or None."""
         if self.gyro.ready and A is not None and self.A_good is not None:
-            R = self.T_good[:3, :3] @ self.gyro.camera_rel(self.A_good, A)
-            if rot_angle(self.T_good[:3, :3].T @ R) > math.radians(0.5):
-                d = self.pivot_depth
-                pivot = self.T_good[:3, 3] + self.T_good[:3, 2] * d
-                orbit = np.eye(4)
-                orbit[:3, :3] = R
-                orbit[:3, 3] = pivot - R[:, 2] * d
-                turn = self.T_good.copy()
-                turn[:3, :3] = R
-                out += [orbit, turn]
+            return self.T_good[:3, :3] @ self.gyro.camera_rel(self.A_good, A)
+        return None
+
+    def _guesses(self, A):
+        """Poses to start ICP from while tracking, best first.
+
+        With the gyro we know how the phone turned since the last good frame, but
+        not how far it moved. When scanning an object you mostly orbit it, so the
+        first guess swings the camera around the point it was looking at; the
+        second keeps the position and only turns; the last is the last good pose."""
+        out = []
+        R = self._gyro_rotation(A)
+        if R is not None and rot_angle(self.T_good[:3, :3].T @ R) > math.radians(0.5):
+            d = self.pivot_depth
+            pivot = self.T_good[:3, 3] + self.T_good[:3, 2] * d
+            orbit = np.eye(4)
+            orbit[:3, :3] = R
+            orbit[:3, 3] = pivot - R[:, 2] * d
+            turn = self.T_good.copy()
+            turn[:3, :3] = R
+            out += [orbit, turn]
         out.append(self.T_good.copy())
         return out
 
-    def _try(self, guess, p, scale):
-        """ICP from one starting pose, then check the result. Returns (ok, pose, match)."""
-        lost = self.stats["tracking"] == "lost"
-        if self.ray_pose is None or not np.allclose(guess, self.ray_pose, atol=1e-6):
-            self._raycast(guess, p, scale)
-        delta = None
-        # Open3D runs ICP coarse-to-fine on an image pyramid. With a small object in a
-        # 320x240 frame the coarsest level has too few points and the solve fails
-        # ("singular 6x6 system"), so retry with fewer levels before giving up.
-        for levels in self._pyramids():
-            try:
-                # When lost, search wider but demand a better match before trusting it.
-                res = self.model.track_frame_to_model(
-                    self.input_frame, self.raycast_frame, scale, p["depth_max"],
-                    p["odo_thr"] * (3 if lost else 1), self._method(), levels)
-                delta = res.transformation.cpu().numpy()
-                break
-            except Exception:
-                continue
+    def _keyframe(self, T, A):
+        """Remember poses spread over the scan, to relocalize from later."""
+        for K_T, _ in self.keyframes:
+            if (np.linalg.norm(K_T[:3, 3] - T[:3, 3]) < 0.06
+                    and rot_angle(K_T[:3, :3].T @ T[:3, :3]) < math.radians(15)):
+                return
+        self.keyframes.append((T.copy(), A))
+        if len(self.keyframes) > 300:
+            self.keyframes.pop(1)
+
+    def _keyframe_guesses(self, A, n=2):
+        """While lost: keyframes facing the way the gyro says the phone faces now."""
+        if not self.keyframes:
+            return []
+        R = self._gyro_rotation(A)
+        if R is not None:
+            order = sorted(self.keyframes, key=lambda k: rot_angle(k[0][:3, :3].T @ R))[:n]
+            out = []
+            for K_T, _ in order:
+                g = K_T.copy()
+                g[:3, :3] = R
+                out.append(g)
+            return out
+        # No gyro yet: walk through the keyframes a couple per frame.
+        out = []
+        for _ in range(min(n, len(self.keyframes))):
+            self.kf_cursor = (self.kf_cursor + 1) % len(self.keyframes)
+            out.append(self.keyframes[self.kf_cursor][0].copy())
+        return out
+
+    def _try(self, vol, guess, p, scale, lo, hi, tol, lost):
+        """ICP on `vol` from one starting pose, then check the result.
+        Returns (ok, pose, match)."""
+        if vol.ray_pose is None or not np.allclose(guess, vol.ray_pose, atol=1e-6):
+            vol.raycast(guess, scale, lo, hi)
+        thr = p["odo_thr"] * (1.5 if vol is self.room and self.separate_room else 1)
+        delta = vol.icp(scale, hi, thr * (3 if lost else 1))
+        need = p["min_fitness"] + (0.1 if lost else 0.0)
         if delta is None:
             # ICP couldn't run at all; if the phone barely moved the guess may still be right.
-            match, coverage = self._agreement(guess, p, scale)
-            need = p["min_fitness"] + (0.1 if lost else 0.0)
+            if not self._plausible(guess, lost):
+                return False, guess, 0.0
+            match, coverage = vol.agreement(guess, scale, lo, hi, tol)
             return match >= need + 0.1 and coverage >= 0.3, guess, match
         jump = float(np.linalg.norm(delta[:3, 3]))
-        if jump > p["max_jump"] * (3 if lost else 1) or rot_angle(delta[:3, :3]) > math.radians(25 if lost else 15):
+        max_jump = p["max_jump"] * (4 if lost else 1)
+        if jump > max_jump or rot_angle(delta[:3, :3]) > math.radians(25 if lost else 15):
             return False, guess, 0.0
         T = guess @ delta
-        match, coverage = self._agreement(T, p, scale)
-        need = p["min_fitness"] + (0.1 if lost else 0.0)
+        if not self._plausible(T, lost):
+            return False, guess, 0.0
+        match, coverage = vol.agreement(T, scale, lo, hi, tol)
         return match >= need and coverage >= 0.3, T, match
 
-    def _method(self):
-        M = o3d.t.pipelines.odometry.Method
-        return M.Hybrid if self.method == "hybrid" else M.PointToPlane
+    def _plausible(self, T, lost):
+        """Reject ICP answers that disagree with the gyro or move impossibly fast.
+        Flat scenes (a desk, a wall) can line up almost anywhere, so a good depth
+        match alone isn't proof."""
+        if self.R_gyro is not None:
+            if rot_angle(T[:3, :3].T @ self.R_gyro) > math.radians(10 if lost else 5):
+                return False
+        if not lost and self.t_good is not None and self.t_now > self.t_good:
+            dt = min(self.t_now - self.t_good, 1.0)
+            if np.linalg.norm(T[:3, 3] - self.T_good[:3, 3]) > 0.02 + 0.8 * dt:
+                return False
+        return True
 
-    def _pyramids(self):
-        C = o3d.t.pipelines.odometry.OdometryConvergenceCriteria
-        if self.shape[1] >= 640:
-            return [[C(10), C(5), C(3)], [C(10), C(5)], [C(15)]]
-        return [[C(10), C(5)], [C(15)]]
-
-    def _agreement(self, T, p, scale):
-        """Render the model from T and compare with this frame's depth.
-
-        match: share of pixels (where both have a surface) whose depths agree within
-               the sensor's noise. coverage: share of this frame the model covers.
-        Doing this ourselves instead of trusting Open3D's ICP fitness, which drops
-        to ~0.4 on the iPhone 13's noisy TrueDepth even when the alignment is right."""
-        self._raycast(T, p, scale)
-        ray = self.raycast_frame.get_data("depth").cpu().numpy()[..., 0]
-        both = self.ray_valid & self.input_valid
-        n_both = int(np.count_nonzero(both))
-        n_in = max(int(np.count_nonzero(self.input_valid)), 1)
-        if n_both < 200:
-            return 0.0, n_both / n_in
-        din = self.input_depth[both].astype(np.float32)
-        diff = np.abs(din - ray[both]) / scale
-        tol = np.maximum(0.006, 0.025 * din / scale)      # ~6 mm, more when farther
-        return float(np.count_nonzero(diff < tol)) / n_both, n_both / n_in
-
-    def _track(self, p, scale, A):
-        if self.frame_id == 0 and self.stats["integrated"] == 0:
+    def _track(self, p, scale, A, depth_u16):
+        if self.room.integrated == 0:
             return True, np.eye(4)
+        lo, hi = self._room_range(p)
+        tol = self._room_tol()
+        lost = self.stats["tracking"] == "lost"
         guesses = self._guesses(A)
-        if self.stats["tracking"] != "lost":
+        if not lost:
             guesses = guesses[:2]          # while tracking, the motion since last frame is small
-        best_fit = 0.0
-        for guess in guesses:
-            ok, T, fitness = self._try(guess, p, scale)
-            best_fit = max(best_fit, fitness)
+        else:
+            guesses = guesses + self._keyframe_guesses(A)
+        best = 0.0
+        for i, guess in enumerate(guesses):
+            ok, T, match = self._try(self.room, guess, p, scale, lo, hi, tol, lost)
+            best = max(best, match)
             if ok:
-                self.stats["fitness"] = round(fitness, 3)
+                self.stats["fitness"] = round(match, 3)
+                if lost:
+                    self.stats["how"] = "gyro" if i < len(guesses) - 2 or not self.keyframes else "keyframe"
                 return True, T
-        self.stats["fitness"] = round(best_fit, 3)
+        # Every few lost frames, search the whole room model for where this view fits.
+        if lost and self.lost_run % 5 == 2 and self.room.integrated >= 10:
+            g = self._global_guess(scale, depth_u16, hi)
+            if g is not None:
+                ok, T, match = self._try(self.room, g, p, scale, lo, hi, tol, True)
+                best = max(best, match)
+                if ok:
+                    self.stats["fitness"] = round(match, 3)
+                    self.stats["how"] = "search"
+                    return True, T
+        self.stats["fitness"] = round(best, 3)
         self.T = guesses[0]
-        if not np.allclose(guesses[0], self.ray_pose, atol=1e-6):
-            self._raycast(guesses[0], p, scale)   # ghost shows the model from the best guess
+        if not np.allclose(guesses[0], self.room.ray_pose if self.room.ray_pose is not None else np.zeros(4), atol=1e-6):
+            self.room.raycast(guesses[0], scale, lo, hi)   # ghost shows the model from the best guess
         return False, guesses[0]
+
+    def _refine(self, T, p, scale, n_obj):
+        """Room tracking is coarse (1 cm voxels); line up against the fine object volume too."""
+        f = self.fine
+        if f.integrated < 3 or n_obj < 500:
+            return T
+        f.raycast(T, scale, p["depth_min"], p["depth_max"])
+        delta = f.icp(scale, p["depth_max"], p["odo_thr"] * 0.6)
+        if delta is None or np.linalg.norm(delta[:3, 3]) > 0.01 or rot_angle(delta[:3, :3]) > math.radians(3):
+            return T
+        T2 = T @ delta
+        m1, c1 = f.agreement(T2, scale, p["depth_min"], p["depth_max"], 0.006)
+        return T2 if m1 >= p["min_fitness"] and c1 >= 0.3 else T
+
+    def _global_guess(self, scale, depth_u16, hi):
+        """FPFH features + RANSAC: where in the room model does this frame fit?"""
+        vox = 0.015
+        r = self.room
+        try:
+            if r.cloud is None or r.integrated - r.cloud_at > 20:
+                pc = r.model.extract_pointcloud(2.0).to_legacy().voxel_down_sample(vox)
+                if len(pc.points) < 200:
+                    return None
+                pc.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=vox * 2.5, max_nn=30))
+                feat = o3d.pipelines.registration.compute_fpfh_feature(
+                    pc, o3d.geometry.KDTreeSearchParamHybrid(radius=vox * 5, max_nn=100))
+                r.cloud, r.cloud_at = (pc, feat), r.integrated
+            tgt, ftgt = r.cloud
+            d = depth_u16.copy()
+            d[d > hi * scale] = 0
+            h, w = d.shape
+            intr = o3d.camera.PinholeCameraIntrinsic(w, h, self.K[0, 0], self.K[1, 1], self.K[0, 2], self.K[1, 2])
+            src = o3d.geometry.PointCloud.create_from_depth_image(
+                o3d.geometry.Image(d), intr, depth_scale=scale, depth_trunc=hi).voxel_down_sample(vox)
+            if len(src.points) < 100:
+                return None
+            src.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=vox * 2.5, max_nn=30))
+            fsrc = o3d.pipelines.registration.compute_fpfh_feature(
+                src, o3d.geometry.KDTreeSearchParamHybrid(radius=vox * 5, max_nn=100))
+            reg = o3d.pipelines.registration
+            res = reg.registration_ransac_based_on_feature_matching(
+                src, tgt, fsrc, ftgt, True, vox * 1.5,
+                reg.TransformationEstimationPointToPoint(False), 3,
+                [reg.CorrespondenceCheckerBasedOnEdgeLength(0.9),
+                 reg.CorrespondenceCheckerBasedOnDistance(vox * 1.5)],
+                reg.RANSACConvergenceCriteria(30000, 0.999))
+            if res.fitness < 0.25:
+                return None
+            return np.asarray(res.transformation)
+        except Exception:
+            return None
 
     def _aim(self, A):
         """While lost: which way to point the phone to get back to the last good view."""
@@ -535,13 +734,11 @@ class Reconstructor:
     # ---------- images ----------
 
     def _ghost_image(self, scale):
-        """Shaded render of the model from the raycast pose, cyan on black."""
-        if self.ray_pose is None or self.stats["integrated"] == 0:
+        """Shaded render of the (room) model from the raycast pose, cyan on black."""
+        r = self.room
+        if r is None or r.ray_pose is None or r.integrated == 0:
             return None
-        try:
-            z = self.raycast_frame.get_data("depth").cpu().numpy()[..., 0] / scale
-        except Exception:
-            return None
+        z = r.ray_depth() / scale
         valid = z > 0
         if not valid.any():
             return np.zeros(z.shape + (3,), np.uint8)
@@ -571,12 +768,12 @@ class Reconstructor:
             return self.T.copy(), self.T_good.copy()
 
     def points(self, max_points=80000):
-        """Current surface as (N,3) float32 positions in meters and (N,3) uint8 colors."""
+        """Current object surface as (N,3) float32 positions in meters and (N,3) uint8 colors."""
         with self.lock:
-            if self.model is None or self.stats["integrated"] == 0:
+            if self.fine is None or self.fine.integrated == 0:
                 return None
             try:
-                pcd = self.model.extract_pointcloud(3.0 if self.stats["integrated"] > 3 else 1.0)
+                pcd = self.fine.model.extract_pointcloud(3.0 if self.fine.integrated > 3 else 1.0)
             except Exception:
                 return None
             if "positions" not in pcd.point or pcd.point.positions.shape[0] == 0:
@@ -592,11 +789,11 @@ class Reconstructor:
         return pos, col
 
     def export(self, path, keep_biggest=True):
-        """Write the mesh to path (.stl, .obj or .ply). Millimeters, Z up, bottom at Z = 0."""
+        """Write the object mesh to path (.stl, .obj or .ply). Millimeters, Z up, bottom at Z = 0."""
         with self.lock:
-            if self.model is None or self.stats["integrated"] == 0:
+            if self.fine is None or self.fine.integrated == 0:
                 raise RuntimeError("Nothing scanned yet")
-            mesh = self.model.extract_trianglemesh(3.0).to_legacy()
+            mesh = self.fine.model.extract_trianglemesh(3.0).to_legacy()
             up = self.up_vector()
         if len(mesh.triangles) == 0:
             raise RuntimeError("Mesh is empty, scan a bit more")

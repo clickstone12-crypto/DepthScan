@@ -180,8 +180,7 @@ def net_stats():
 
 def range_msg():
     """Tells the phone which depths matter, so it can skip sending the rest."""
-    return json.dumps({"type": "range", **{m: [recon.params(m)["depth_min"], recon.params(m)["depth_max"]]
-                                          for m in ("truedepth", "lidar")}})
+    return json.dumps({"type": "range", **{m: recon.phone_range(m) for m in ("truedepth", "lidar")}})
 
 
 def status_msg():
@@ -191,6 +190,8 @@ def status_msg():
     s.update({"type": "status", "phones": len(phones), "paused": recon.paused,
               "upChoice": recon.up_choice, "up": recon.up_vector().round(4).tolist(),
               "pose": T.T.reshape(-1).round(5).tolist(),          # column-major, for three.js
+              "K": None if recon.shape is None else [float(recon.K[0, 0]), float(recon.K[1, 1]),
+                                                     recon.shape[1], recon.shape[0]],
               "goodPose": T_good.T.reshape(-1).round(5).tolist(),
               "settings": {m: recon.params(m) for m in ("truedepth", "lidar")}})
     s.pop("calibratedNow", None)
@@ -216,6 +217,10 @@ def worker():
             if recon.stats.pop("restarted", False):
                 post(json.dumps({"type": "cleared"}))
                 log("Lost tracking right at the start, so started over from the current view.")
+            if stats.get("how"):
+                how = {"gyro": "using the gyro", "keyframe": "from a saved viewpoint",
+                       "search": "by searching the whole model"}[stats["how"]]
+                log(f"Tracking back {how}.")
             if stats.pop("calibratedNow", False):
                 recon.stats.pop("calibratedNow", None)
                 log("Gyro calibrated and saved. Tracking will use the gyro from now on.")
