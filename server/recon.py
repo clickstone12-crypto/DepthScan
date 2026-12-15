@@ -644,9 +644,7 @@ class Reconstructor:
         delta = f.icp(scale, p["depth_max"], p["odo_thr"] * 0.6)
         if delta is None or np.linalg.norm(delta[:3, 3]) > 0.01 or rot_angle(delta[:3, :3]) > math.radians(3):
             return T
-        T2 = T @ delta
-        m1, c1 = f.agreement(T2, scale, p["depth_min"], p["depth_max"], 0.006)
-        return T2 if m1 >= p["min_fitness"] and c1 >= 0.3 else T
+        return T @ delta   # small, bounded correction; skip a second check to save a raycast
 
     def _global_guess(self, scale, depth_u16, hi):
         """FPFH features + RANSAC: where in the room model does this frame fit?"""
