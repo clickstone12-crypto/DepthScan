@@ -1,12 +1,14 @@
 import AVFoundation
 
-/// Front-facing TrueDepth (Face ID) camera: 640x480 depth plus matching color.
-/// No pose is available, so the computer tracks the phone from the depth itself.
+/// Front-facing TrueDepth (Face ID) camera: depth plus matching color.
+/// No pose is available, so the server tracks the phone from the depth itself,
+/// helped by the gyro readings sent with each frame.
 final class TrueDepthSource: NSObject, AVCaptureDataOutputSynchronizerDelegate {
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "depthscan.truedepth", qos: .userInitiated)
     private let videoOut = AVCaptureVideoDataOutput()
     private let depthOut = AVCaptureDepthDataOutput()
+    private var device: AVCaptureDevice?
     private var sync: AVCaptureDataOutputSynchronizer?
     private var frameIndex = 0
     private var warnedNoCalibration = false
@@ -20,7 +22,8 @@ final class TrueDepthSource: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) != nil
     }
 
-    func start() {
+    /// detail = 640x480 depth, otherwise 320x240 (4x less data, tracks more smoothly).
+    func start(detail: Bool) {
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             guard let self = self else { return }
             guard granted else {
@@ -28,11 +31,12 @@ final class TrueDepthSource: NSObject, AVCaptureDataOutputSynchronizerDelegate {
                 return
             }
             self.queue.async {
-                if self.sync == nil {
-                    do { try self.configure() } catch {
-                        self.onMessage?("TrueDepth setup failed: \(error.localizedDescription)")
-                        return
-                    }
+                do {
+                    if self.sync == nil { try self.configure() }
+                    try self.pickDepthFormat(detail: detail)
+                } catch {
+                    self.onMessage?("TrueDepth setup failed: \(error.localizedDescription)")
+                    return
                 }
                 self.frameIndex = 0
                 if !self.session.isRunning { self.session.startRunning() }
@@ -52,6 +56,7 @@ final class TrueDepthSource: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         guard let device = AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) else {
             throw fail("This phone has no TrueDepth camera")
         }
+        self.device = device
         session.beginConfiguration()
         defer { session.commitConfiguration() }
         session.sessionPreset = .vga640x480
@@ -79,25 +84,29 @@ final class TrueDepthSource: NSObject, AVCaptureDataOutputSynchronizerDelegate {
             }
         }
 
-        // Pick the highest-resolution real depth format (not disparity).
+        let s = AVCaptureDataOutputSynchronizer(dataOutputs: [videoOut, depthOut])
+        s.setDelegate(self, queue: queue)
+        sync = s
+    }
+
+    private func pickDepthFormat(detail: Bool) throws {
+        guard let device = device else { return }
         let formats = device.activeFormat.supportedDepthDataFormats.filter {
             let t = CMFormatDescriptionGetMediaSubType($0.formatDescription)
             return t == kCVPixelFormatType_DepthFloat32 || t == kCVPixelFormatType_DepthFloat16
         }
-        if let best = formats.max(by: {
-            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
-                CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
-        }) {
-            try device.lockForConfiguration()
-            device.activeDepthDataFormat = best
-            device.unlockForConfiguration()
-            let dims = CMVideoFormatDescriptionGetDimensions(best.formatDescription)
-            onMessage?("TrueDepth ready: \(dims.width)x\(dims.height) depth")
+        func width(_ f: AVCaptureDevice.Format) -> Int32 {
+            CMVideoFormatDescriptionGetDimensions(f.formatDescription).width
         }
-
-        let s = AVCaptureDataOutputSynchronizer(dataOutputs: [videoOut, depthOut])
-        s.setDelegate(self, queue: queue)
-        sync = s
+        let sorted = formats.sorted { width($0) < width($1) }
+        // Fast: the smallest format at least 320 wide. Detail: the biggest.
+        let pick = detail ? sorted.last : (sorted.first { width($0) >= 320 } ?? sorted.last)
+        guard let best = pick else { return }
+        try device.lockForConfiguration()
+        device.activeDepthDataFormat = best
+        device.unlockForConfiguration()
+        let dims = CMVideoFormatDescriptionGetDimensions(best.formatDescription)
+        onMessage?("TrueDepth ready: \(dims.width)x\(dims.height) depth")
     }
 
     func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
@@ -108,12 +117,13 @@ final class TrueDepthSource: NSObject, AVCaptureDataOutputSynchronizerDelegate {
               let sv = collection.synchronizedData(for: videoOut) as? AVCaptureSynchronizedSampleBufferData,
               !sv.sampleBufferWasDropped,
               let pixels = CMSampleBufferGetImageBuffer(sv.sampleBuffer) else { return }
+        let imu = Motion.shared.snapshot()
 
         var depthData = sd.depthData
         if depthData.depthDataType != kCVPixelFormatType_DepthFloat32 {
             depthData = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         }
-        let depth = DepthConvert.toUInt16(depthData.depthDataMap)
+        let depth = DepthConvert.encode(depthData.depthDataMap)
         guard let jpeg = JPEG.encode(pixels, width: depth.width, height: depth.height) else { return }
 
         // Intrinsics are given for a reference size; scale them to the depth map.
@@ -135,13 +145,15 @@ final class TrueDepthSource: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         }
 
         frameIndex += 1
-        let header: [String: Any] = [
+        var header: [String: Any] = [
             "type": "frame", "mode": "truedepth", "index": frameIndex,
             "width": depth.width, "height": depth.height,
             "fx": fx, "fy": fy, "cx": cx, "cy": cy,
             "depthScale": Double(DepthConvert.unitsPerMeter),
+            "depthEncoding": depth.encoding,
             "t": CMTimeGetSeconds(sd.timestamp),
         ]
+        if let imu = imu { header["imu"] = imu }
         if let packet = Packet.make(header: header, depth: depth.data, jpeg: jpeg) {
             deliver?(packet)
         }

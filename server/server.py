@@ -1,8 +1,9 @@
 """DepthScan server: receives depth frames from the iPhone app and serves the web viewer.
 
-Run:  python server.py   (or run.bat on Windows)
-Then open http://localhost:8765 on this computer and type one of the printed
-addresses into the iPhone app.
+Run:  python server.py   (run.bat on Windows, run.sh on Linux)
+Then open http://<this computer>:<port> in a browser and type one of the
+printed addresses into the iPhone app. For a USB cable, run tether.py on the
+computer the phone is plugged into and point it at this server.
 """
 
 import asyncio
@@ -15,13 +16,14 @@ import struct
 import subprocess
 import threading
 import time
+import zlib
 from datetime import datetime
 
 import numpy as np
 from aiohttp import WSMsgType, web
 from PIL import Image
 
-from recon import Reconstructor
+from recon import MANUAL_UP, Reconstructor
 
 PORT = int(os.environ.get("DEPTHSCAN_PORT", "8765"))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,7 +31,7 @@ STATIC = os.path.join(HERE, "static")
 SCANS = os.path.join(HERE, "scans")
 os.makedirs(SCANS, exist_ok=True)
 
-recon = Reconstructor()
+recon = Reconstructor(os.path.join(HERE, "calib.json"))
 viewers = set()
 phones = set()
 loop = None
@@ -37,12 +39,27 @@ loop = None
 # Newest frame waiting for the worker. Older ones get dropped so we never lag behind.
 latest = {"frame": None}
 latest_cv = threading.Condition()
+net = {"times": [], "bytes": [], "dropped": 0, "link": None}
 
 
 # ---------- helpers ----------
 
+def decode_depth(raw, header, w, h):
+    enc = header.get("depthEncoding", "raw")
+    if enc == "raw":
+        return np.frombuffer(raw, dtype="<u2", count=w * h).reshape(h, w).copy()
+    try:
+        data = zlib.decompress(raw, -15)      # Apple's "zlib" is raw DEFLATE
+    except zlib.error:
+        data = zlib.decompress(raw)
+    d = np.frombuffer(data, dtype="<u2", count=w * h).reshape(h, w)
+    if enc == "delta-deflate":                # each pixel was stored minus its left neighbor
+        d = np.cumsum(d, axis=1, dtype=np.uint16)
+    return np.ascontiguousarray(d)
+
+
 def parse_frame(buf):
-    """Packet: b'DSCN' | uint32 LE header length | JSON header | depth uint16 | JPEG."""
+    """Packet: b'DSCN' | uint32 LE header length | JSON header | depth | JPEG."""
     if len(buf) < 8 or buf[:4] != b"DSCN":
         raise ValueError("not a DepthScan frame")
     (hlen,) = struct.unpack_from("<I", buf, 4)
@@ -50,9 +67,9 @@ def parse_frame(buf):
     off = 8 + hlen
     w, h = int(header["width"]), int(header["height"])
     dbytes = int(header.get("depthBytes", w * h * 2))
-    depth = np.frombuffer(buf, dtype="<u2", count=w * h, offset=off).reshape(h, w)
+    depth = decode_depth(buf[off:off + dbytes], header, w, h)
     off += dbytes
-    jpeg = buf[off:off + int(header.get("jpegBytes", len(buf) - off))]
+    jpeg = bytes(buf[off:off + int(header.get("jpegBytes", len(buf) - off))])
     if jpeg:
         img = Image.open(io.BytesIO(jpeg)).convert("RGB")
         if img.size != (w, h):
@@ -60,7 +77,7 @@ def parse_frame(buf):
         rgb = np.asarray(img, dtype=np.uint8)
     else:
         rgb = np.full((h, w, 3), 180, np.uint8)
-    return header, depth.astype(np.uint16), rgb
+    return header, depth, rgb, jpeg
 
 
 def _turbo_lut():
@@ -75,6 +92,12 @@ def _turbo_lut():
 TURBO = _turbo_lut()
 
 
+def jpeg_bytes(img, quality=70):
+    out = io.BytesIO()
+    Image.fromarray(img).save(out, "JPEG", quality=quality)
+    return out.getvalue()
+
+
 def depth_preview(depth, header, params):
     """Color the depth image: near = red, far = blue, out of range = dark gray, no data = black."""
     scale = float(header.get("depthScale", 10000))
@@ -84,9 +107,7 @@ def depth_preview(depth, header, params):
     img = TURBO[(255 - t * 255).astype(np.uint8)]
     img[(d < lo) | (d > hi)] = (45, 45, 45)
     img[d == 0] = (0, 0, 0)
-    out = io.BytesIO()
-    Image.fromarray(img).save(out, "JPEG", quality=70)
-    return out.getvalue()
+    return jpeg_bytes(img)
 
 
 def local_ips():
@@ -114,24 +135,25 @@ def local_ips():
     return sorted(ip for ip in ips if not ip.startswith("127."))
 
 
-async def broadcast(msg):
-    dead = []
-    for ws in list(viewers):
+async def _send_all(targets, msg):
+    for ws in list(targets):
         try:
             if isinstance(msg, (bytes, bytearray)):
                 await ws.send_bytes(msg)
             else:
                 await ws.send_str(msg)
         except Exception:
-            dead.append(ws)
-    for ws in dead:
-        viewers.discard(ws)
+            targets.discard(ws)
 
 
-def post(msg):
-    """Thread-safe broadcast from the worker thread."""
+async def broadcast(msg):
+    await _send_all(viewers, msg)
+
+
+def post(msg, to_phones=False):
+    """Thread-safe send from the worker thread."""
     if loop is not None:
-        asyncio.run_coroutine_threadsafe(broadcast(msg), loop)
+        asyncio.run_coroutine_threadsafe(_send_all(phones if to_phones else viewers, msg), loop)
 
 
 def log(text, source="server"):
@@ -139,12 +161,28 @@ def log(text, source="server"):
     post(json.dumps({"type": "log", "source": source, "msg": text}))
 
 
-def status_msg(extra=None):
+def net_stats():
+    now = time.time()
+    keep = [i for i, t in enumerate(net["times"]) if now - t < 2.0]
+    net["times"] = [net["times"][i] for i in keep]
+    net["bytes"] = [net["bytes"][i] for i in keep]
+    n = len(net["times"])
+    return {"recvFps": round(n / 2.0, 1),
+            "kbPerFrame": int(sum(net["bytes"]) / n / 1024) if n else 0,
+            "mbps": round(sum(net["bytes"]) * 8 / 2.0 / 1e6, 1),
+            "serverDropped": net["dropped"], "link": net["link"]}
+
+
+def status_msg():
     s = dict(recon.stats)
+    T, T_good = recon.poses()
+    s.update(net_stats())
     s.update({"type": "status", "phones": len(phones), "paused": recon.paused,
+              "upChoice": recon.up_choice, "up": recon.up_vector().round(4).tolist(),
+              "pose": T.T.reshape(-1).round(5).tolist(),          # column-major, for three.js
+              "goodPose": T_good.T.reshape(-1).round(5).tolist(),
               "settings": {m: recon.params(m) for m in ("truedepth", "lidar")}})
-    if extra:
-        s.update(extra)
+    s.pop("calibratedNow", None)
     return json.dumps(s)
 
 
@@ -152,16 +190,31 @@ def status_msg(extra=None):
 
 def worker():
     last_points = 0.0
+    last_state = None
+    n = 0
     while True:
         with latest_cv:
             while latest["frame"] is None:
                 latest_cv.wait()
-            header, depth, rgb = latest["frame"]
+            header, depth, rgb, jpeg = latest["frame"]
             latest["frame"] = None
         try:
-            recon.process(header, depth, rgb)
+            stats = recon.process(header, depth, rgb)
+            n += 1
+            if stats.pop("calibratedNow", False):
+                recon.stats.pop("calibratedNow", None)
+                log("Gyro calibrated and saved. Tracking will use the gyro from now on.")
+            if jpeg:
+                post(b"CAM0" + jpeg)
             post(b"IMG0" + depth_preview(depth, header, recon.params(header.get("mode"))))
+            ghost = recon.ghost
+            if ghost is not None and (stats["tracking"] == "lost" or n % 2 == 0):
+                post(b"GHO0" + jpeg_bytes(ghost, 60))
             post(status_msg())
+            state = stats["tracking"]
+            if state != last_state and state in ("ok", "lost"):
+                post(json.dumps({"type": "tracking", "state": state}), to_phones=True)
+                last_state = state
             now = time.time()
             if now - last_points > 1.0:
                 last_points = now
@@ -175,21 +228,23 @@ def send_points():
     if pts is None:
         return
     pos, col = pts
-    cam = recon.camera_position()
-    post(b"PTS0" + struct.pack("<I", len(pos)) + cam.tobytes() + pos.tobytes() + col.tobytes())
+    post(b"PTS0" + struct.pack("<I", len(pos)) + pos.tobytes() + col.tobytes())
 
 
 # ---------- HTTP / websocket handlers ----------
 
 async def index(request):
-    return web.FileResponse(os.path.join(STATIC, "index.html"))
+    return web.FileResponse(os.path.join(STATIC, "index.html"),
+                            headers={"Cache-Control": "no-cache"})
 
 
 async def phone_ws(request):
     ws = web.WebSocketResponse(max_msg_size=32 * 1024 * 1024, heartbeat=10)
     await ws.prepare(request)
     phones.add(ws)
-    log(f"Phone connected from {request.remote}")
+    link = request.query.get("link", "wifi")
+    net["link"] = link
+    log(f"Phone connected from {request.remote}" + (" (USB cable via laptop)" if link == "usb" else ""))
     await broadcast(status_msg())
     try:
         async for msg in ws:
@@ -199,7 +254,11 @@ async def phone_ws(request):
                 except Exception as e:
                     log(f"Bad frame: {e!r}")
                     continue
+                net["times"].append(time.time())
+                net["bytes"].append(len(msg.data))
                 with latest_cv:
+                    if latest["frame"] is not None:
+                        net["dropped"] += 1
                     latest["frame"] = frame
                     latest_cv.notify()
             elif msg.type == WSMsgType.TEXT:
@@ -211,11 +270,15 @@ async def phone_ws(request):
                 if kind == "log":
                     log(data.get("msg", ""), source="phone")
                 elif kind == "start":
-                    log(f"Phone started scanning ({data.get('mode')}, {data.get('device', '?')})", source="phone")
+                    net["dropped"] = 0
+                    log(f"Phone started scanning ({data.get('mode')}, {data.get('quality', '')})",
+                        source="phone")
                 elif kind == "stop":
                     log("Phone stopped scanning", source="phone")
     finally:
         phones.discard(ws)
+        if not phones:
+            net["link"] = None
         log("Phone disconnected")
         await broadcast(status_msg())
     return ws
@@ -234,13 +297,13 @@ async def viewer_ws(request):
                 cmd = json.loads(msg.data)
             except ValueError:
                 continue
-            await handle_command(ws, cmd)
+            await handle_command(cmd)
     finally:
         viewers.discard(ws)
     return ws
 
 
-async def handle_command(ws, cmd):
+async def handle_command(cmd):
     c = cmd.get("cmd")
     if c == "reset":
         recon.reset()
@@ -248,9 +311,15 @@ async def handle_command(ws, cmd):
         log("Scan cleared")
     elif c == "pause":
         recon.paused = bool(cmd.get("value", not recon.paused))
-        log("Paused, tracking only" if recon.paused else "Resumed")
+        log("Paused: tracking only, nothing added" if recon.paused else "Resumed")
     elif c == "settings":
         recon.set_settings(cmd.get("mode", "truedepth"), cmd.get("values", {}))
+    elif c == "up":
+        choice = cmd.get("value", "auto")
+        recon.up_choice = choice if choice in MANUAL_UP else "auto"
+    elif c == "recalibrate":
+        recon.gyro.forget()
+        log("Gyro calibration cleared. Scan something and move around it to relearn.")
     elif c == "export":
         fmt = cmd.get("fmt", "stl").lower()
         if fmt not in ("stl", "obj", "ply"):
@@ -266,13 +335,11 @@ async def handle_command(ws, cmd):
             return
         log(f"Saved {name}: {info['triangles']:,} triangles, "
             f"{info['size_mm'][0]} × {info['size_mm'][1]} × {info['size_mm'][2]} mm")
-        await broadcast(json.dumps({"type": "exported", "name": name, "url": f"/scans/{name}",
-                                    "path": path, **info}))
+        await broadcast(json.dumps({"type": "exported", "name": name, "url": f"/scans/{name}", **info}))
     await broadcast(status_msg())
 
 
 def main():
-    global loop
     app = web.Application(client_max_size=64 * 1024 * 1024)
     app.router.add_get("/", index)
     app.router.add_get("/ws/phone", phone_ws)
@@ -288,14 +355,13 @@ def main():
     app.on_startup.append(on_startup)
 
     print("\nDepthScan server")
-    print(f"  Viewer on this computer:  http://localhost:{PORT}")
+    print(f"  Viewer:  http://localhost:{PORT}  (or this computer's address below, from another device)")
     ips = local_ips()
     if ips:
         print("  Type one of these into the iPhone app:")
         for ip in ips:
             print(f"      {ip}:{PORT}")
-    else:
-        print("  Couldn't find this computer's network address. Run 'ipconfig' to look it up.")
+    print("  Gyro:", "calibrated" if recon.gyro.ready else "not calibrated yet (learns during your first TrueDepth scan)")
     print("  Scans are saved in", SCANS)
     print("  Press Ctrl+C to quit.\n", flush=True)
     web.run_app(app, host="0.0.0.0", port=PORT, print=None)

@@ -2,36 +2,62 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>DepthScan</title>
 <style>
   :root { --bg:#111418; --panel:#1a1f26; --line:#2a313b; --text:#e6e9ee; --dim:#8b95a3; --acc:#4da3ff; --ok:#3ccf7a; --bad:#ff5d5d; --warn:#f5b942; }
   * { box-sizing:border-box; }
-  body { margin:0; height:100vh; display:flex; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, Segoe UI, sans-serif; }
-  #view { flex:1; position:relative; min-width:0; }
-  #view canvas { display:block; }
-  #hint { position:absolute; left:16px; bottom:14px; color:var(--dim); font-size:12px; pointer-events:none; }
-  #bar { position:absolute; left:12px; top:12px; display:flex; gap:8px; flex-wrap:wrap; }
-  .pill { background:#000a; border:1px solid var(--line); border-radius:99px; padding:4px 10px; font-size:12px; }
-  .pill b { font-weight:600; }
-  #side { width:340px; background:var(--panel); border-left:1px solid var(--line); overflow-y:auto; padding:14px; display:flex; flex-direction:column; gap:14px; }
-  h1 { font-size:16px; margin:0; }
-  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin:0 0 6px; font-weight:600; }
-  #previewWrap { background:#000; border:1px solid var(--line); border-radius:8px; aspect-ratio:4/3; display:flex; align-items:center; justify-content:center; overflow:hidden; }
-  #preview { max-width:100%; max-height:100%; transition:transform .2s; }
-  button, select { background:#252c36; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px 10px; font:inherit; cursor:pointer; }
+  html, body { margin:0; height:100%; }
+  body { display:grid; grid-template-columns: 1fr 420px; grid-template-rows: 100%; background:var(--bg); color:var(--text);
+         font:14px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; }
+  #view { position:relative; min-width:0; min-height:0; overflow:hidden; }
+  #view canvas { display:block; touch-action:none; }
+  #hint { position:absolute; left:14px; bottom:12px; color:var(--dim); font-size:12px; pointer-events:none; }
+  #bar { position:absolute; left:10px; top:10px; right:10px; display:flex; gap:6px; flex-wrap:wrap; pointer-events:none; }
+  .pill { background:#000b; border:1px solid var(--line); border-radius:99px; padding:4px 10px; font-size:12px; }
+  #side { background:var(--panel); border-left:1px solid var(--line); overflow-y:auto; padding:12px 14px 30px; display:flex; flex-direction:column; gap:14px; }
+  h1 { font-size:16px; margin:0; display:flex; justify-content:space-between; align-items:center; }
+  h2 { font-size:11px; text-transform:uppercase; letter-spacing:.07em; color:var(--dim); margin:0 0 6px; font-weight:600; }
+  button, select { background:#252c36; color:var(--text); border:1px solid var(--line); border-radius:7px; padding:8px 10px; font:inherit; cursor:pointer; }
   button:hover { border-color:var(--acc); }
   button.primary { background:var(--acc); border-color:var(--acc); color:#04121f; font-weight:600; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .row > button { flex:1; }
   label { color:var(--dim); font-size:13px; }
+  .chk { display:flex; align-items:center; gap:5px; color:var(--text); }
   input[type=range] { width:100%; }
   .slider { display:grid; grid-template-columns:1fr auto; gap:2px 8px; align-items:center; margin-bottom:6px; }
   .slider input { grid-column:1 / span 2; }
-  #log { background:#0d1014; border:1px solid var(--line); border-radius:6px; height:150px; overflow-y:auto; padding:6px 8px; font:12px/1.45 Consolas, monospace; white-space:pre-wrap; }
+  .small { font-size:12px; color:var(--dim); }
+  #log { background:#0d1014; border:1px solid var(--line); border-radius:6px; height:140px; overflow-y:auto; padding:6px 8px; font:12px/1.45 ui-monospace, Consolas, monospace; white-space:pre-wrap; }
   #log .phone { color:var(--warn); }
   #files a { color:var(--acc); display:block; margin:3px 0; word-break:break-all; }
-  .small { font-size:12px; color:var(--dim); }
+  details summary { cursor:pointer; color:var(--dim); font-size:12px; text-transform:uppercase; letter-spacing:.07em; }
+
+  /* viewfinder */
+  #finder { position:relative; background:#000; border:2px solid var(--line); border-radius:10px; aspect-ratio:1; overflow:hidden; }
+  #finder.ok { border-color:var(--ok); } #finder.lost { border-color:var(--bad); }
+  #layers { position:absolute; left:50%; top:50%; width:100%; aspect-ratio:4/3; transform:translate(-50%,-50%); transition:transform .25s; }
+  #layers img { position:absolute; inset:0; width:100%; height:100%; object-fit:fill; }
+  #ghost { mix-blend-mode:screen; }
+  #aim { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  #banner { position:absolute; left:0; right:0; bottom:0; padding:8px 10px; font-weight:600; text-align:center; background:#000c; display:none; }
+  #banner.lost { display:block; color:var(--bad); } #banner.warn { display:block; color:var(--warn); }
+  #stats { display:grid; grid-template-columns:auto 1fr; gap:2px 10px; font-size:12px; }
+  #stats span:nth-child(odd) { color:var(--dim); }
+
+  /* iPad portrait, phones: viewfinder on top, 3D view, then controls */
+  @media (max-width: 900px) {
+    html, body { height:auto; }
+    body { display:flex; flex-direction:column; }
+    #side { display:contents; }
+    #side > * { order:2; margin:0 14px 14px; }
+    #side > h1 { order:0; margin-top:12px; }
+    #side > .top { order:0; }
+    #finder { max-width:560px; width:100%; margin:0 auto; }
+    #view { order:1; height:45vh; margin-bottom:14px; border-top:1px solid var(--line); border-bottom:1px solid var(--line); }
+  }
 </style>
 <script type="importmap">
 { "imports": {
@@ -45,22 +71,32 @@
   <div id="bar">
     <span class="pill" id="pPhone">Phone: <b>not connected</b></span>
     <span class="pill" id="pTrack">Tracking: <b>waiting</b></span>
-    <span class="pill" id="pStats">0 fps · 0 frames</span>
+    <span class="pill" id="pFrames">0 frames fused</span>
   </div>
-  <div id="hint">Drag to orbit · right-drag to pan · scroll to zoom</div>
+  <div id="hint">Drag to orbit · right-drag or two fingers to pan · scroll or pinch to zoom</div>
 </div>
 
 <div id="side">
-  <h1>DepthScan</h1>
+  <h1>DepthScan <span class="small" id="link"></span></h1>
 
-  <div>
-    <h2>Live depth</h2>
-    <div id="previewWrap"><img id="preview" alt=""></div>
-    <div class="row" style="margin-top:6px">
-      <button id="rotate">Rotate preview</button>
-      <button id="recenter">Recenter 3D view</button>
+  <div class="top">
+    <div id="finder">
+      <div id="layers">
+        <img id="cam" alt="">
+        <img id="depth" alt="">
+        <img id="ghost" alt="">
+        <svg id="aim" viewBox="0 0 100 75" preserveAspectRatio="none"></svg>
+      </div>
+      <div id="banner"></div>
     </div>
-    <div class="small" style="margin-top:4px">Red is close, blue is far. Gray is outside the scan range and gets ignored.</div>
+    <div class="row" style="margin-top:8px">
+      <label class="chk"><input type="checkbox" id="showCam" checked> Camera</label>
+      <label class="chk"><input type="checkbox" id="showDepth" checked> Depth</label>
+      <label class="chk"><input type="checkbox" id="showGhost" checked> Model</label>
+      <button id="rotate" style="flex:0 0 auto">⟳ Rotate</button>
+    </div>
+    <div class="slider" style="margin-top:6px"><label for="depthAlpha">Depth over camera</label><span id="depthAlphaV"></span><input id="depthAlpha" type="range" min="0" max="100" value="55"></div>
+    <div class="small">Cyan is the model seen from where the phone should be. When tracking is lost, move the phone until the live view lines up with it and follow the arrow.</div>
   </div>
 
   <div>
@@ -68,6 +104,7 @@
     <div class="row">
       <button id="clear">Clear scan</button>
       <button id="pause">Pause</button>
+      <button id="recenter">Recenter view</button>
     </div>
   </div>
 
@@ -83,7 +120,7 @@
       <label for="voxel">Detail</label>
       <select id="voxel"></select>
     </div>
-    <div class="small" style="margin-top:4px">Set "Farthest" just past your object so the table and background drop out. Detail changes apply when you clear the scan.</div>
+    <div class="small" style="margin-top:4px">Set "Farthest" just past your object so the table and background turn gray. Detail changes apply when you clear the scan.</div>
   </div>
 
   <div>
@@ -93,9 +130,34 @@
       <button data-fmt="obj">OBJ</button>
       <button data-fmt="ply">PLY (color)</button>
     </div>
-    <div class="row" style="margin-top:6px"><label><input type="checkbox" id="biggest" checked> Keep only the biggest piece</label></div>
+    <div class="row" style="margin-top:8px">
+      <label class="chk"><input type="checkbox" id="biggest" checked> Keep only the biggest piece</label>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <label for="up">Up is</label>
+      <select id="up">
+        <option value="auto">Automatic (gyro)</option>
+        <option value="-y">Top of the camera image</option>
+        <option value="+x">Right side of the image</option>
+        <option value="-x">Left side of the image</option>
+        <option value="+y">Bottom of the image</option>
+      </select>
+    </div>
     <div id="files" style="margin-top:6px"></div>
   </div>
+
+  <div>
+    <h2>Connection</h2>
+    <div id="stats"></div>
+  </div>
+
+  <details>
+    <summary>Advanced</summary>
+    <div class="row" style="margin-top:8px">
+      <button id="recal">Relearn gyro alignment</button>
+    </div>
+    <div class="small" style="margin-top:4px">Only needed if tracking gets worse after an iOS update or if you switch phones.</div>
+  </details>
 
   <div>
     <h2>Log</h2>
@@ -114,7 +176,7 @@ const store = { get(k, d) { try { const v = localStorage.getItem(k); return v ==
 // ---------- 3D view ----------
 const view = $('view');
 const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 view.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x111418);
@@ -123,64 +185,122 @@ camera.position.set(0, 0.15, 0.4);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 
-// Open3D camera frame is y-down / z-forward; flip it so up is up.
+// `world` holds everything in the scanner's coordinates; it's rotated so the server's "up" is +Y here.
 const world = new THREE.Group();
-world.rotation.x = Math.PI;
 scene.add(world);
 const grid = new THREE.GridHelper(1, 20, 0x333a44, 0x22272f);
 scene.add(grid);
 
 const geom = new THREE.BufferGeometry();
-const cloud = new THREE.Points(geom, new THREE.PointsMaterial({ size: 0.0015, vertexColors: true, sizeAttenuation: true }));
+const cloud = new THREE.Points(geom, new THREE.PointsMaterial({ size: 0.0015, vertexColors: true }));
 world.add(cloud);
-const phoneMarker = new THREE.Mesh(new THREE.SphereGeometry(0.004), new THREE.MeshBasicMaterial({ color: 0x4da3ff }));
-world.add(phoneMarker);
+
+function makeFrustum(color) {
+  // camera looks down +z, y down: a small pyramid with an "up" tick
+  const s = 0.02, d = 0.03;
+  const p = [[0,0,0],[-s,-s*0.75,d],[s,-s*0.75,d],[s,s*0.75,d],[-s,s*0.75,d]];
+  const v = [];
+  const seg = (a, b) => v.push(...p[a], ...p[b]);
+  seg(0,1); seg(0,2); seg(0,3); seg(0,4); seg(1,2); seg(2,3); seg(3,4); seg(4,1);
+  v.push(0, -s*0.75, d, 0, -s*1.2, d);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+  const m = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color }));
+  m.matrixAutoUpdate = false;
+  return m;
+}
+const phone = makeFrustum(0x4da3ff), goodPhone = makeFrustum(0x3ccf7a);
+world.add(phone, goodPhone);
+goodPhone.visible = false;
 let fitted = false;
 
 function resize() {
   const w = view.clientWidth, h = view.clientHeight;
-  renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
+  renderer.setSize(w, h); camera.aspect = w / Math.max(h, 1); camera.updateProjectionMatrix();
 }
-window.addEventListener('resize', resize); resize();
+new ResizeObserver(resize).observe(view); resize();
 (function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, camera); })();
 
 function fitView() {
   if (!geom.attributes.position) return;
+  world.updateMatrixWorld(true);
   geom.computeBoundingSphere();
   const s = geom.boundingSphere; if (!s || !isFinite(s.radius) || s.radius === 0) return;
   const c = s.center.clone().applyMatrix4(world.matrixWorld);
   controls.target.copy(c);
-  camera.position.copy(c).add(new THREE.Vector3(0, s.radius * 0.8, s.radius * 2.6));
+  camera.position.copy(c).add(new THREE.Vector3(0, s.radius * 0.9, s.radius * 2.6));
   camera.near = s.radius / 100; camera.far = s.radius * 100; camera.updateProjectionMatrix();
   grid.position.y = c.y - s.radius; grid.scale.setScalar(Math.max(s.radius * 4, 0.05));
   cloud.material.size = Math.max(s.radius / 120, 0.0008);
 }
 
 function setPoints(buf) {
-  const dv = new DataView(buf);
-  const n = dv.getUint32(4, true);
-  const cam = new Float32Array(buf, 8, 3);
-  const pos = new Float32Array(buf.slice(20, 20 + n * 12));
-  const col = new Uint8Array(buf.slice(20 + n * 12, 20 + n * 15));
+  const n = new DataView(buf).getUint32(4, true);
+  const pos = new Float32Array(buf.slice(8, 8 + n * 12));
+  const col = new Uint8Array(buf.slice(8 + n * 12, 8 + n * 15));
   geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geom.setAttribute('color', new THREE.BufferAttribute(col, 3, true));
   geom.computeBoundingSphere();
-  phoneMarker.position.set(cam[0], cam[1], cam[2]);
   if (!fitted) { fitView(); fitted = true; }
 }
 
-// ---------- preview ----------
-let rot = store.get('rot', 90);
-const applyRot = () => { $('preview').style.transform = `rotate(${rot}deg)`; };
-applyRot();
-$('rotate').onclick = () => { rot = (rot + 90) % 360; store.set('rot', rot); applyRot(); };
-$('recenter').onclick = fitView;
-let lastUrl = null;
-function setPreview(buf) {
+let upKey = '';
+function setUp(up) {
+  const key = up.join(',');
+  if (key === upKey) return;
+  upKey = key;
+  world.quaternion.setFromUnitVectors(new THREE.Vector3(...up).normalize(), new THREE.Vector3(0, 1, 0));
+  if (fitted) fitView();
+}
+
+// ---------- viewfinder ----------
+const imgs = { CAM0: $('cam'), IMG0: $('depth'), GHO0: $('ghost') };
+const urls = {};
+function setImage(tag, buf) {
   const url = URL.createObjectURL(new Blob([buf.slice(4)], { type: 'image/jpeg' }));
-  $('preview').src = url;
-  if (lastUrl) URL.revokeObjectURL(lastUrl);
-  lastUrl = url;
+  imgs[tag].src = url;
+  if (urls[tag]) URL.revokeObjectURL(urls[tag]);
+  urls[tag] = url;
+}
+function applyLayers() {
+  const cam = $('showCam').checked;
+  $('cam').style.display = cam ? '' : 'none';
+  $('depth').style.display = $('showDepth').checked ? '' : 'none';
+  $('depth').style.opacity = cam ? $('depthAlpha').value / 100 : 1;
+  $('ghost').style.display = $('showGhost').checked ? '' : 'none';
+  $('depthAlphaV').textContent = $('depthAlpha').value + '%';
+  store.set('layers', { cam, depth: $('showDepth').checked, ghost: $('showGhost').checked, alpha: $('depthAlpha').value });
+}
+{ const l = store.get('layers', null);
+  if (l) { $('showCam').checked = l.cam; $('showDepth').checked = l.depth; $('showGhost').checked = l.ghost; $('depthAlpha').value = l.alpha; } }
+['showCam', 'showDepth', 'showGhost'].forEach(id => $(id).onchange = applyLayers);
+$('depthAlpha').oninput = applyLayers;
+applyLayers();
+
+// Preview rotation: automatic from the gyro once known, otherwise whatever you pick.
+let manualRot = store.get('rot', null), autoRot = null;
+function applyRot() {
+  const r = manualRot ?? autoRot ?? 90;
+  $('layers').style.transform = `translate(-50%,-50%) rotate(${r}deg)`;
+  $('rotate').textContent = manualRot === null && autoRot !== null ? '⟳ Rotate (auto)' : '⟳ Rotate';
+}
+$('rotate').onclick = () => {
+  manualRot = ((manualRot ?? autoRot ?? 90) + 90) % 360;
+  store.set('rot', manualRot); applyRot();
+};
+$('rotate').ondblclick = () => { manualRot = null; store.set('rot', null); applyRot(); };
+applyRot();
+
+function drawAim(aim) {
+  const svg = $('aim');
+  if (!aim || aim.deg < 3) { svg.innerHTML = ''; return; }
+  // dx, dy are in image coordinates (x right, y down); the svg sits inside the rotated layer.
+  const cx = 50, cy = 37.5, L = Math.min(8 + aim.deg, 30);
+  const x2 = cx + aim.dx * L * 1.0, y2 = cy + aim.dy * L * 0.75;
+  svg.innerHTML = `<defs><marker id="h" markerWidth="4" markerHeight="4" refX="2" refY="2" orient="auto">
+      <path d="M0,0 L4,2 L0,4 z" fill="#ff5d5d"/></marker></defs>
+    <line x1="${cx}" y1="${cy}" x2="${x2}" y2="${y2}" stroke="#ff5d5d" stroke-width="1.6" marker-end="url(#h)"/>
+    <circle cx="${cx}" cy="${cy}" r="1.4" fill="#ff5d5d"/>`;
 }
 
 // ---------- settings ----------
@@ -209,11 +329,14 @@ function pushSettings() {
 $('dmin').oninput = $('dmax').oninput = pushSettings;
 $('voxel').onchange = pushSettings;
 $('mode').onchange = () => { modeTouched = true; fillSettings(); };
+$('up').onchange = () => send({ cmd: 'up', value: $('up').value });
 
 // ---------- buttons ----------
 $('clear').onclick = () => send({ cmd: 'reset' });
 let paused = false;
 $('pause').onclick = () => send({ cmd: 'pause', value: !paused });
+$('recenter').onclick = fitView;
+$('recal').onclick = () => { if (confirm('Forget the gyro alignment and relearn it during the next scan?')) send({ cmd: 'recalibrate' }); };
 document.querySelectorAll('[data-fmt]').forEach(b => b.onclick = () => send({ cmd: 'export', fmt: b.dataset.fmt, keepBiggest: $('biggest').checked }));
 
 // ---------- log ----------
@@ -227,15 +350,52 @@ function addLog(msg, cls) {
 }
 
 // ---------- status ----------
+const m4 = new THREE.Matrix4();
 function setStatus(s) {
-  $('pPhone').innerHTML = `Phone: <b>${s.phones ? 'connected' : 'not connected'}</b>${s.mode ? ' · ' + (s.mode === 'lidar' ? 'LiDAR' : 'TrueDepth') : ''}`;
+  const modeName = s.mode === 'lidar' ? 'LiDAR' : s.mode === 'truedepth' ? 'TrueDepth' : '';
+  $('pPhone').innerHTML = `Phone: <b>${s.phones ? 'connected' : 'not connected'}</b>${modeName ? ' · ' + modeName : ''}`;
   $('pPhone').style.borderColor = s.phones ? 'var(--ok)' : 'var(--line)';
+  $('link').textContent = s.link === 'usb' ? 'USB cable' : s.link ? 'network' : '';
   const t = s.tracking || 'waiting';
   const color = t === 'ok' ? 'var(--ok)' : t === 'lost' ? 'var(--bad)' : 'var(--warn)';
   const fit = s.mode === 'truedepth' && s.fitness ? ` · match ${Math.round(s.fitness * 100)}%` : '';
-  $('pTrack').innerHTML = `Tracking: <b style="color:${color}">${t === 'lost' ? 'LOST, move back to where you were' : t}</b>${fit}`;
-  $('pStats').textContent = `${s.fps} fps · ${s.integrated} frames fused · ${s.lost} dropped`;
+  $('pTrack').innerHTML = `Tracking: <b style="color:${color}">${t}</b>${fit}`;
+  $('pFrames').textContent = `${s.integrated} frames fused · ${s.lost} lost · ${s.recovered || 0} recovered`;
+  $('finder').className = t === 'ok' ? 'ok' : t === 'lost' ? 'lost' : '';
+
+  const tooFast = s.mode === 'truedepth' && s.speed > 60;
+  const banner = $('banner');
+  if (t === 'lost') {
+    banner.className = 'lost';
+    banner.textContent = s.aim && s.aim.deg >= 3
+      ? `Tracking lost: aim back ~${s.aim.deg}° along the arrow, then line up with the cyan model`
+      : 'Tracking lost: move back to where it last worked and line up with the cyan model';
+  } else if (t === 'nothing in range') {
+    banner.className = 'warn'; banner.textContent = 'Nothing in range: move closer or raise "Farthest"';
+  } else if (tooFast) {
+    banner.className = 'warn'; banner.textContent = 'Slow down';
+  } else { banner.className = ''; }
+  drawAim(t === 'lost' ? s.aim : null);
+
+  autoRot = s.imgRot ?? null; applyRot();
+  if (s.up) setUp(s.up);
+  if (s.pose) { phone.matrix.fromArray(s.pose); phone.material.color.set(t === 'lost' ? 0xff5d5d : 0x4da3ff); }
+  goodPhone.visible = t === 'lost' && !!s.goodPose;
+  if (s.goodPose) goodPhone.matrix.fromArray(s.goodPose);
+
+  const rows = [
+    ['Link', s.link === 'usb' ? 'USB cable → laptop → server' : s.link ? 'Wi-Fi / Tailscale' : '—'],
+    ['Arriving', `${s.recvFps} fps · ${s.kbPerFrame} KB/frame · ${s.mbps} Mbit/s`],
+    ['Processed', `${s.fps} fps · ${s.ms} ms/frame`],
+    ['Skipped (server busy)', String(s.serverDropped)],
+    ['Gyro', s.calib || '—'],
+    ['Phone turning', `${s.speed || 0}°/s`],
+  ];
+  $('stats').innerHTML = rows.map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join('');
+
   paused = s.paused; $('pause').textContent = paused ? 'Resume' : 'Pause';
+  $('up').value = s.upChoice || 'auto';
+  $('up').disabled = s.mode === 'lidar';
   settings = s.settings;
   if (s.mode && !modeTouched && $('mode').value !== s.mode) { $('mode').value = s.mode; fillSettings(); }
   if (!$('voxel').options.length) fillSettings();
@@ -245,22 +405,24 @@ function setStatus(s) {
 let ws = null;
 function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
 function connect() {
-  ws = new WebSocket(`ws://${location.host}/ws/viewer`);
+  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/viewer`);
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => addLog('Connected to server');
   ws.onclose = () => { addLog('Lost connection to server, retrying…'); setTimeout(connect, 1500); };
   ws.onmessage = ev => {
     if (typeof ev.data !== 'string') {
       const tag = String.fromCharCode(...new Uint8Array(ev.data, 0, 4));
-      if (tag === 'IMG0') setPreview(ev.data);
-      else if (tag === 'PTS0') setPoints(ev.data);
+      if (tag === 'PTS0') setPoints(ev.data);
+      else if (imgs[tag]) setImage(tag, ev.data);
       return;
     }
     const m = JSON.parse(ev.data);
     if (m.type === 'status') setStatus(m);
     else if (m.type === 'log') addLog((m.source === 'phone' ? '📱 ' : '') + m.msg, m.source === 'phone' ? 'phone' : '');
-    else if (m.type === 'cleared') { geom.deleteAttribute('position'); geom.deleteAttribute('color'); fitted = false; }
-    else if (m.type === 'exported') {
+    else if (m.type === 'cleared') {
+      geom.deleteAttribute('position'); geom.deleteAttribute('color'); fitted = false;
+      $('ghost').removeAttribute('src');
+    } else if (m.type === 'exported') {
       const a = document.createElement('a');
       a.href = m.url; a.download = m.name;
       a.textContent = `${m.name} (${m.size_mm.join(' × ')} mm)`;

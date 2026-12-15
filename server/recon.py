@@ -1,13 +1,27 @@
 """3D reconstruction for DepthScan.
 
 Fuses depth frames from the phone into a TSDF voxel volume with Open3D.
-- TrueDepth frames have no pose, so each frame is tracked against the model
-  built so far (frame-to-model ICP). Keep the object still and move the phone.
-- LiDAR frames carry ARKit's pose, so they're integrated directly.
+
+TrueDepth frames carry no camera pose, so each frame is tracked against the
+model built so far (frame-to-model ICP). The phone also sends its gyro
+attitude. The first time you scan, GyroCalibrator works out how the gyro's axes
+line up with the depth camera's by comparing gyro rotations with ICP rotations,
+then saves that to calib.json. After that the gyro:
+  - predicts each new pose, so ICP starts close to the answer
+  - keeps predicting while tracking is lost, so it can pick back up
+  - says which way is down, so scans come out upright
+  - drives the "aim back" arrow in the viewer
+
+LiDAR frames carry ARKit's pose (already gravity-aligned), so they're
+integrated directly.
 """
 
+import json
+import math
+import os
 import threading
 import time
+from itertools import permutations, product
 
 import numpy as np
 import open3d as o3d
@@ -26,7 +40,7 @@ PRESETS = {
         "trunc": 4.0,         # truncation distance, in voxels
         "odo_thr": 0.01,      # max point distance for ICP correspondences
         "min_fitness": 0.5,   # share of in-range pixels that must match the model
-        "max_jump": 0.03,     # a jump bigger than this between frames counts as lost
+        "max_jump": 0.03,     # a correction bigger than this counts as lost
     },
     "lidar": {
         "voxel": 0.01,        # 1 cm voxels
@@ -44,12 +58,159 @@ PRESETS = {
 # ARKit camera: x right, y up, looks down -z.  Open3D/OpenCV: x right, y down, looks down +z.
 ARKIT_TO_CV = np.diag([1.0, -1.0, -1.0, 1.0])
 
+# Camera-relative "up" choices for when the gyro isn't calibrated yet (TrueDepth, first scan).
+MANUAL_UP = {"-y": (0, -1, 0), "+y": (0, 1, 0), "+x": (1, 0, 0), "-x": (-1, 0, 0)}
+
+
+# ---------- small math helpers ----------
+
+def quat_to_R(q):
+    x, y, z, w = q
+    n = math.sqrt(x * x + y * y + z * z + w * w) or 1.0
+    x, y, z, w = x / n, y / n, z / n, w / n
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])
+
+
+def rot_angle(R):
+    return math.acos(max(-1.0, min(1.0, (np.trace(R) - 1) / 2)))
+
+
+def rotation_between(a, b):
+    """Rotation matrix turning unit vector a onto unit vector b."""
+    a = np.asarray(a, float) / np.linalg.norm(a)
+    b = np.asarray(b, float) / np.linalg.norm(b)
+    v = np.cross(a, b)
+    c = float(np.dot(a, b))
+    if c < -0.999999:  # opposite: turn 180° about any perpendicular axis
+        axis = np.cross(a, [1, 0, 0])
+        if np.linalg.norm(axis) < 1e-6:
+            axis = np.cross(a, [0, 1, 0])
+        axis /= np.linalg.norm(axis)
+        return 2 * np.outer(axis, axis) - np.eye(3)
+    vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + vx + vx @ vx / (1 + c)
+
+
+def _axis_rotations():
+    """The 24 rotations that map coordinate axes onto coordinate axes."""
+    out = []
+    for perm in permutations(range(3)):
+        for signs in product((1, -1), repeat=3):
+            M = np.zeros((3, 3))
+            for row, (col, s) in enumerate(zip(perm, signs)):
+                M[row, col] = s
+            if np.linalg.det(M) > 0:
+                out.append(M)
+    return out
+
+
+# Every way the gyro could relate to the camera: 24 axis mappings x 2 quaternion conventions.
+CANDIDATES = [(C, conv) for C in _axis_rotations() for conv in (0, 1)]
+
+
+class GyroCalibrator:
+    """Finds C (device axes -> camera axes) by matching gyro and ICP rotations."""
+
+    NEEDED = 10              # samples before deciding
+    MIN_STEP = math.radians(4)
+
+    def __init__(self, path):
+        self.path = path
+        self.C = None
+        self.conv = 0
+        try:
+            with open(path) as f:
+                d = json.load(f)["truedepth"]
+            self.C = np.array(d["C"], float)
+            self.conv = int(d["conv"])
+        except (OSError, KeyError, ValueError, TypeError):
+            pass
+        self.restart()
+
+    @property
+    def ready(self):
+        return self.C is not None
+
+    def restart(self):
+        self.err = np.zeros(len(CANDIDATES))
+        self.n = 0
+        self.anchor = None   # (R_world_cam, A_device) of the last sample
+        self.ambiguous = False
+
+    def forget(self):
+        self.C = None
+        self.restart()
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
+
+    def device_rel(self, A0, A1, conv=None):
+        conv = self.conv if conv is None else conv
+        return A0.T @ A1 if conv == 0 else A0 @ A1.T
+
+    def camera_rel(self, A0, A1):
+        """Camera rotation (in the earlier camera's frame) implied by the gyro."""
+        return self.C @ self.device_rel(A0, A1) @ self.C.T
+
+    def add(self, R_wc, A):
+        """Feed every successfully tracked TrueDepth frame. Returns True when it just finished."""
+        if self.ready:
+            return False
+        if self.anchor is None:
+            self.anchor = (R_wc, A)
+            return False
+        R0, A0 = self.anchor
+        Rc = R0.T @ R_wc
+        ang = rot_angle(Rc)
+        if ang < self.MIN_STEP:
+            return False
+        self.anchor = (R_wc, A)
+        if ang > math.radians(40):  # too big a step to trust
+            return False
+        for i, (C, conv) in enumerate(CANDIDATES):
+            P = C @ self.device_rel(A0, A, conv) @ C.T
+            self.err[i] += rot_angle(Rc.T @ P)
+        self.n += 1
+        if self.n < self.NEEDED:
+            return False
+        mean = self.err / self.n
+        order = np.argsort(mean)
+        best, second = mean[order[0]], mean[order[1]]
+        if best < math.radians(4) and second > 2.0 * best:
+            self.C, self.conv = CANDIDATES[order[0]]
+            try:
+                with open(self.path, "w") as f:
+                    json.dump({"truedepth": {"C": self.C.tolist(), "conv": int(self.conv),
+                                             "error_deg": round(math.degrees(best), 2)}}, f, indent=1)
+            except OSError:
+                pass
+            return True
+        # Rotating around just one axis can't tell some mappings apart.
+        self.ambiguous = second < 1.5 * best
+        if self.n > 40:  # start over rather than average in a bad stretch forever
+            self.restart()
+        return False
+
+    def status(self):
+        if self.ready:
+            return "calibrated"
+        if self.ambiguous:
+            return f"learning {self.n}/{self.NEEDED}: tilt up/down too, not just side to side"
+        return f"learning {min(self.n, self.NEEDED)}/{self.NEEDED}"
+
 
 class Reconstructor:
-    def __init__(self):
+    def __init__(self, calib_path):
         self.lock = threading.RLock()
         self.overrides = {"truedepth": {}, "lidar": {}}
         self.paused = False
+        self.up_choice = "auto"
+        self.gyro = GyroCalibrator(calib_path)
         self._clear()
 
     # ---------- setup ----------
@@ -59,10 +220,17 @@ class Reconstructor:
         self.mode = None
         self.shape = None
         self.frame_id = 0
-        self.T = np.eye(4)
-        self.lidar_origin_inv = None
-        self.stats = {"frames": 0, "integrated": 0, "lost": 0, "tracking": "waiting",
-                      "fitness": 0.0, "fps": 0.0, "mode": None}
+        self.T = np.eye(4)            # current best guess of the camera pose (camera -> world)
+        self.T_good = np.eye(4)       # last pose where tracking worked
+        self.A_good = None            # gyro attitude at that pose
+        self.ray_pose = None          # pose the raycast frame was rendered from
+        self.lidar_t0 = None
+        self.pivot_depth = 0.3        # typical distance to what you're scanning
+        self.up_sum = np.zeros(3)
+        self.ghost = None
+        self.stats = {"frames": 0, "integrated": 0, "lost": 0, "recovered": 0,
+                      "tracking": "waiting", "fitness": 0.0, "fps": 0.0, "ms": 0,
+                      "mode": None, "aim": None, "speed": 0, "imgRot": None}
         self._times = []
 
     def params(self, mode=None):
@@ -74,6 +242,8 @@ class Reconstructor:
     def reset(self):
         with self.lock:
             self._clear()
+            if not self.gyro.ready:
+                self.gyro.restart()
 
     def set_settings(self, mode, values):
         """Live settings from the viewer. voxel changes apply on the next reset."""
@@ -86,110 +256,257 @@ class Reconstructor:
     def _configure(self, mode, w, h, K):
         p = self.params(mode)
         dev = o3c.Device("CPU:0")
-        self.K = o3c.Tensor(np.asarray(K, dtype=np.float64))
+        self.K = np.asarray(K, dtype=np.float64)
+        Kt = o3c.Tensor(self.K)
         self.model = o3d.t.pipelines.slam.Model(
-            p["voxel"], int(p["block_res"]), int(p["block_count"]),
-            o3c.Tensor(np.eye(4)), dev)
-        self.input_frame = o3d.t.pipelines.slam.Frame(h, w, self.K, dev)
-        self.raycast_frame = o3d.t.pipelines.slam.Frame(h, w, self.K, dev)
+            p["voxel"], int(p["block_res"]), int(p["block_count"]), o3c.Tensor(np.eye(4)), dev)
+        self.input_frame = o3d.t.pipelines.slam.Frame(h, w, Kt, dev)
+        self.raycast_frame = o3d.t.pipelines.slam.Frame(h, w, Kt, dev)
         self.mode = mode
         self.shape = (h, w)
-        self.frame_id = 0
-        self.T = np.eye(4)
-        self.lidar_origin_inv = None
         self.stats["mode"] = mode
 
     # ---------- per frame ----------
 
     def process(self, header, depth_u16, rgb):
         """depth_u16: (H, W) uint16, rgb: (H, W, 3) uint8. Returns a stats dict."""
+        t_start = time.time()
         with self.lock:
             mode = header.get("mode", "truedepth")
             h, w = depth_u16.shape
-            K = [[header["fx"], 0, header["cx"]],
-                 [0, header["fy"], header["cy"]],
-                 [0, 0, 1]]
+            K = [[header["fx"], 0, header["cx"]], [0, header["fy"], header["cy"]], [0, 0, 1]]
             if self.model is None or self.mode != mode or self.shape != (h, w):
+                if self.model is not None:
+                    self._clear()
                 self._configure(mode, w, h, K)
 
             p = self.params()
             scale = float(header.get("depthScale", 10000))
+            imu = header.get("imu") or {}
+            A = quat_to_R(imu["q"]) if "q" in imu else None
+            g_dev = np.asarray(imu["g"], float) if "g" in imu else None
+            self.stats["speed"] = round(math.degrees(float(imu.get("rate", 0.0))))
 
             # Throw away depth outside the working range before anything else.
             d = depth_u16.copy()
             d[(d < p["depth_min"] * scale) | (d > p["depth_max"] * scale)] = 0
-            valid = np.count_nonzero(d)
+            valid = int(np.count_nonzero(d))
             self.valid_frac = valid / d.size
+            self.stats["frames"] += 1
             if valid < 500:
                 self.stats["tracking"] = "nothing in range"
-                self._tick()
+                self._finish(t_start)
                 return dict(self.stats)
 
             self.input_frame.set_data_from_image("depth", o3d.t.geometry.Image(o3c.Tensor(d)))
             self.input_frame.set_data_from_image(
                 "color", o3d.t.geometry.Image(o3c.Tensor(np.ascontiguousarray(rgb))))
 
-            ok, T = self._pose(mode, header, scale, p)
-            self.stats["frames"] += 1
+            if mode == "lidar":
+                ok, T = self._lidar_pose(header)
+            else:
+                ok, T = self._track(p, scale, A)
+
             if ok:
+                if self.stats["tracking"] == "lost":
+                    self.stats["recovered"] += 1
                 self.T = T
-                self.stats["tracking"] = "ok" if not self.paused else "paused"
+                self.T_good = T
+                self.A_good = A
+                self.pivot_depth = float(np.median(d[d > 0])) / scale
+                self.stats["tracking"] = "paused" if self.paused else "ok"
+                self.stats["aim"] = None
+                if mode == "truedepth" and A is not None and self.gyro.add(T[:3, :3], A):
+                    self.stats["calibratedNow"] = True
                 if not self.paused:
-                    self.model.update_frame_pose(self.frame_id, o3c.Tensor(T))
+                    self._set_pose(T)
                     self.model.integrate(self.input_frame, scale, p["depth_max"], p["trunc"])
-                    self.model.synthesize_model_frame(
-                        self.raycast_frame, scale, p["depth_min"], p["depth_max"], p["trunc"], False)
                     self.frame_id += 1
                     self.stats["integrated"] += 1
+                self._raycast(T, p, scale)
             else:
                 self.stats["lost"] += 1
                 self.stats["tracking"] = "lost"
-            self._tick()
+                self.stats["aim"] = self._aim(A)
+
+            self._update_up(mode, g_dev)
+            self.ghost = self._ghost_image(scale)
+            self._finish(t_start)
             return dict(self.stats)
 
-    def _pose(self, mode, header, scale, p):
-        if mode == "lidar":
-            pose = header.get("pose")
-            if pose is None:
-                return False, self.T
-            T_arkit = np.asarray(pose, dtype=np.float64).reshape(4, 4, order="F")
-            T = T_arkit @ ARKIT_TO_CV
-            if self.lidar_origin_inv is None:
-                self.lidar_origin_inv = np.linalg.inv(T)
-            return True, self.lidar_origin_inv @ T
+    def _set_pose(self, T):
+        self.model.update_frame_pose(self.frame_id, o3c.Tensor(T))
 
-        # TrueDepth: first frame defines the origin, later frames track against the model.
-        if self.frame_id == 0:
-            return True, np.eye(4)
+    def _raycast(self, T, p, scale):
+        self._set_pose(T)
+        self.model.synthesize_model_frame(
+            self.raycast_frame, scale, p["depth_min"], p["depth_max"], p["trunc"], False)
+        self.ray_pose = T.copy()
+
+    def _lidar_pose(self, header):
+        pose = header.get("pose")
+        if pose is None:
+            return False, self.T
+        T = np.asarray(pose, dtype=np.float64).reshape(4, 4, order="F") @ ARKIT_TO_CV
+        # Keep ARKit's gravity-aligned rotation; just move the origin to where we started.
+        if self.lidar_t0 is None:
+            self.lidar_t0 = T[:3, 3].copy()
+        T[:3, 3] -= self.lidar_t0
+        return True, T
+
+    def _guesses(self, A):
+        """Candidate poses to start ICP from, best first.
+
+        With the gyro we know how the phone turned since the last good frame,
+        but not how far it moved. When scanning an object you mostly orbit it,
+        so the first guess swings the camera around the point it was looking
+        at; the second keeps the position and only turns; the last is simply
+        the last good pose."""
+        out = []
+        if self.gyro.ready and A is not None and self.A_good is not None:
+            R = self.T_good[:3, :3] @ self.gyro.camera_rel(self.A_good, A)
+            if rot_angle(self.T_good[:3, :3].T @ R) > math.radians(0.5):
+                d = self.pivot_depth
+                pivot = self.T_good[:3, 3] + self.T_good[:3, 2] * d
+                orbit = np.eye(4)
+                orbit[:3, :3] = R
+                orbit[:3, 3] = pivot - R[:, 2] * d
+                turn = self.T_good.copy()
+                turn[:3, :3] = R
+                out += [orbit, turn]
+        out.append(self.T_good.copy())
+        return out
+
+    def _try(self, guess, p, scale):
+        """ICP from one starting pose. Returns (ok, pose, fitness)."""
+        lost = self.stats["tracking"] == "lost"
+        if self.ray_pose is None or not np.allclose(guess, self.ray_pose, atol=1e-6):
+            self._raycast(guess, p, scale)
         try:
+            # When lost, search wider but demand a better match before trusting it.
             res = self.model.track_frame_to_model(
-                self.input_frame, self.raycast_frame, scale, p["depth_max"], p["odo_thr"])
+                self.input_frame, self.raycast_frame, scale, p["depth_max"],
+                p["odo_thr"] * (3 if lost else 1))
         except Exception:
-            self.stats["fitness"] = 0.0
-            return False, self.T
+            return False, guess, 0.0
         delta = res.transformation.cpu().numpy()
-        # Open3D's fitness is inliers / all pixels; turn it into inliers / in-range pixels.
-        fitness = float(res.fitness) / max(self.valid_frac, 1e-6)
-        self.stats["fitness"] = round(min(fitness, 1.0), 3)
+        # Open3D's fitness is inliers / all pixels; make it inliers / in-range pixels.
+        fitness = min(float(res.fitness) / max(self.valid_frac, 1e-6), 1.0)
+        need = p["min_fitness"] + (0.1 if lost else 0.0)
         jump = float(np.linalg.norm(delta[:3, 3]))
-        if fitness < p["min_fitness"] or jump > p["max_jump"]:
-            return False, self.T
-        return True, self.T @ delta
+        ok = (fitness >= need and jump <= p["max_jump"] * (3 if lost else 1)
+              and rot_angle(delta[:3, :3]) <= math.radians(25 if lost else 15))
+        return ok, guess @ delta, fitness
 
-    def _tick(self):
+    def _track(self, p, scale, A):
+        if self.frame_id == 0 and self.stats["integrated"] == 0:
+            return True, np.eye(4)
+        guesses = self._guesses(A)
+        if self.stats["tracking"] != "lost":
+            guesses = guesses[:2]          # while tracking, the motion since last frame is small
+        best_fit = 0.0
+        for guess in guesses:
+            ok, T, fitness = self._try(guess, p, scale)
+            best_fit = max(best_fit, fitness)
+            if ok:
+                self.stats["fitness"] = round(fitness, 3)
+                return True, T
+        self.stats["fitness"] = round(best_fit, 3)
+        self.T = guesses[0]
+        if not np.allclose(guesses[0], self.ray_pose, atol=1e-6):
+            self._raycast(guesses[0], p, scale)   # ghost shows the model from the best guess
+        return False, guesses[0]
+
+    def _aim(self, A):
+        """While lost: which way to point the phone to get back to the last good view."""
+        if not (self.gyro.ready and A is not None and self.A_good is not None):
+            return None
+        R = self.gyro.camera_rel(self.A_good, A)   # now, relative to the last good camera
+        f = R[:, 2]                                 # where the camera looks now, in old image axes
+        deg = math.degrees(math.acos(max(-1.0, min(1.0, f[2]))))
+        v = np.array([-f[0], -f[1]])
+        n = float(np.linalg.norm(v))
+        if n < 1e-6:
+            return {"dx": 0.0, "dy": 0.0, "deg": round(deg)}
+        v /= n
+        return {"dx": round(float(v[0]), 3), "dy": round(float(v[1]), 3), "deg": round(deg)}
+
+    # ---------- which way is up ----------
+
+    def _gravity_cam(self, g_dev):
+        """Gravity direction in the current camera's axes, if we can know it."""
+        if self.mode == "lidar":
+            return self.T[:3, :3].T @ np.array([0.0, -1.0, 0.0])
+        if self.gyro.ready and g_dev is not None and np.linalg.norm(g_dev) > 0.1:
+            return self.gyro.C @ (g_dev / np.linalg.norm(g_dev))
+        return None
+
+    def _update_up(self, mode, g_dev):
+        g_cam = self._gravity_cam(g_dev)
+        if g_cam is None:
+            self.stats["imgRot"] = None
+            return
+        # Rotate the 2D preview so gravity points down the screen (snapped to 90°).
+        ang = math.degrees(math.atan2(g_cam[1], g_cam[0]))
+        self.stats["imgRot"] = int(round((90 - ang) / 90.0)) % 4 * 90
+        if mode == "truedepth" and self.stats["tracking"] in ("ok", "paused"):
+            self.up_sum += -(self.T[:3, :3] @ g_cam)
+
+    def up_vector(self):
+        """World 'up' for display and export."""
+        if self.mode == "lidar":
+            return np.array([0.0, 1.0, 0.0])
+        if self.up_choice in MANUAL_UP:
+            return np.array(MANUAL_UP[self.up_choice], float)
+        if np.linalg.norm(self.up_sum) > 1e-6:
+            return self.up_sum / np.linalg.norm(self.up_sum)
+        return np.array(MANUAL_UP["-y"], float)
+
+    # ---------- images ----------
+
+    def _ghost_image(self, scale):
+        """Shaded render of the model from the raycast pose, cyan on black."""
+        if self.ray_pose is None or self.stats["integrated"] == 0:
+            return None
+        try:
+            z = self.raycast_frame.get_data("depth").cpu().numpy()[..., 0] / scale
+        except Exception:
+            return None
+        valid = z > 0
+        if not valid.any():
+            return np.zeros(z.shape + (3,), np.uint8)
+        fx, fy = self.K[0, 0], self.K[1, 1]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            zz = np.where(valid, z, np.nan)
+            dzdx = np.gradient(zz, axis=1) * fx / zz
+            dzdy = np.gradient(zz, axis=0) * fy / zz
+            n = np.stack([-dzdx, -dzdy, -np.ones_like(zz)], -1)
+            n /= np.linalg.norm(n, axis=-1, keepdims=True)
+        light = np.array([-0.3, -0.4, -0.87])   # from roughly behind the camera
+        shade = np.clip(np.nan_to_num(n @ light), 0, 1) * 0.8 + 0.2
+        shade[~valid] = 0
+        return (shade[..., None] * np.array([90, 230, 255])).astype(np.uint8)
+
+    def _finish(self, t_start):
         now = time.time()
         self._times = [t for t in self._times if now - t < 2.0] + [now]
         self.stats["fps"] = round(len(self._times) / 2.0, 1)
+        self.stats["ms"] = int((now - t_start) * 1000)
+        self.stats["calib"] = self.gyro.status() if self.mode == "truedepth" else "ARKit"
 
     # ---------- output ----------
+
+    def poses(self):
+        with self.lock:
+            return self.T.copy(), self.T_good.copy()
 
     def points(self, max_points=80000):
         """Current surface as (N,3) float32 positions in meters and (N,3) uint8 colors."""
         with self.lock:
-            if self.model is None or self.frame_id == 0:
+            if self.model is None or self.stats["integrated"] == 0:
                 return None
             try:
-                pcd = self.model.extract_pointcloud(3.0)
+                pcd = self.model.extract_pointcloud(3.0 if self.stats["integrated"] > 3 else 1.0)
             except Exception:
                 return None
             if "positions" not in pcd.point or pcd.point.positions.shape[0] == 0:
@@ -204,16 +521,13 @@ class Reconstructor:
             pos, col = pos[idx], col[idx]
         return pos, col
 
-    def camera_position(self):
-        with self.lock:
-            return self.T[:3, 3].astype(np.float32).copy()
-
     def export(self, path, keep_biggest=True):
-        """Write the mesh to path (.stl, .obj or .ply). Units are millimeters, Z up."""
+        """Write the mesh to path (.stl, .obj or .ply). Millimeters, Z up, bottom at Z = 0."""
         with self.lock:
-            if self.model is None or self.frame_id == 0:
+            if self.model is None or self.stats["integrated"] == 0:
                 raise RuntimeError("Nothing scanned yet")
             mesh = self.model.extract_trianglemesh(3.0).to_legacy()
+            up = self.up_vector()
         if len(mesh.triangles) == 0:
             raise RuntimeError("Mesh is empty, scan a bit more")
 
@@ -224,12 +538,8 @@ class Reconstructor:
             mesh.remove_triangles_by_mask(clusters != int(counts.argmax()))
             mesh.remove_unreferenced_vertices()
 
-        # Camera frame is y-down / z-forward. Rotate so the scan sits Z-up for CAD,
-        # and convert meters -> millimeters (STL has no units; Fusion assumes mm).
-        R = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=np.float64)
-        mesh.rotate(R, center=(0, 0, 0))
-        mesh.scale(1000.0, center=(0, 0, 0))
-        # Center it on the origin with the bottom at Z = 0 so it lands somewhere sane in CAD.
+        mesh.rotate(rotation_between(up, [0, 0, 1]), center=(0, 0, 0))
+        mesh.scale(1000.0, center=(0, 0, 0))   # STL has no units; Fusion assumes mm
         bb = mesh.get_axis_aligned_bounding_box()
         c, lo = bb.get_center(), bb.get_min_bound()
         mesh.translate((-c[0], -c[1], -lo[2]))
@@ -240,5 +550,4 @@ class Reconstructor:
         if not o3d.io.write_triangle_mesh(path, mesh):
             raise RuntimeError("Open3D couldn't write " + path)
         bb = mesh.get_axis_aligned_bounding_box().get_extent()
-        return {"triangles": len(mesh.triangles),
-                "size_mm": [round(float(x), 1) for x in bb]}
+        return {"triangles": len(mesh.triangles), "size_mm": [round(float(x), 1) for x in bb]}

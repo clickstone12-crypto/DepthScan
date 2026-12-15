@@ -40,9 +40,9 @@ final class LidarSource: NSObject, ARSessionDelegate {
         guard case .normal = frame.camera.trackingState else { return }
         guard shouldCapture?() == true, let sceneDepth = frame.sceneDepth else { return }
 
-        let depth = DepthConvert.toUInt16(sceneDepth.depthMap,
-                                          confidence: sceneDepth.confidenceMap,
-                                          minConfidence: minConfidence)
+        let depth = DepthConvert.encode(sceneDepth.depthMap,
+                                        confidence: sceneDepth.confidenceMap,
+                                        minConfidence: minConfidence)
         guard let jpeg = JPEG.encode(frame.capturedImage, width: depth.width, height: depth.height) else { return }
 
         // ARKit intrinsics are for the full color image; scale them to the depth map.
@@ -57,15 +57,17 @@ final class LidarSource: NSObject, ARSessionDelegate {
         let pose: [Double] = cols.flatMap { [Double($0.x), Double($0.y), Double($0.z), Double($0.w)] }
 
         frameIndex += 1
-        let header: [String: Any] = [
+        var header: [String: Any] = [
             "type": "frame", "mode": "lidar", "index": frameIndex,
             "width": depth.width, "height": depth.height,
             "fx": Double(K.columns.0.x) * sx, "fy": Double(K.columns.1.y) * sy,
             "cx": Double(K.columns.2.x) * sx, "cy": Double(K.columns.2.y) * sy,
             "depthScale": Double(DepthConvert.unitsPerMeter),
+            "depthEncoding": depth.encoding,
             "pose": pose,
             "t": frame.timestamp,
         ]
+        if let imu = Motion.shared.snapshot() { header["imu"] = imu }
         if let packet = Packet.make(header: header, depth: depth.data, jpeg: jpeg) {
             deliver?(packet)
         }

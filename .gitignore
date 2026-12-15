@@ -9,3 +9,5 @@ ios/build/
 ios/Payload/
 *.ipa
 .DS_Store
+server/calib.json
+server/tether.json
