@@ -29,7 +29,10 @@ def main():
     path = sys.argv[1]
     calib = sys.argv[sys.argv.index("--calib") + 1] if "--calib" in sys.argv else tempfile.mktemp()
     r = Reconstructor(calib)
+    start = int(sys.argv[sys.argv.index("--start") + 1]) if "--start" in sys.argv else 0
     for i, data in enumerate(frames(path)):
+        if i < start:
+            continue
         header, depth, rgb, _ = server.parse_frame(data)
         st = r.process(header, depth, rgb)
         valid = depth[depth > 0]

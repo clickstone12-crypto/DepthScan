@@ -304,7 +304,7 @@ function drawAim(aim) {
 }
 
 // ---------- settings ----------
-const VOXELS = { truedepth: [[0.0005, 'Fine (0.5 mm)'], [0.001, 'Normal (1 mm)'], [0.002, 'Coarse (2 mm)']],
+const VOXELS = { truedepth: [[0.001, 'Fine (1 mm, slower)'], [0.002, 'Normal (2 mm)'], [0.003, 'Coarse (3 mm)']],
                  lidar: [[0.005, 'Fine (5 mm)'], [0.01, 'Normal (1 cm)'], [0.02, 'Coarse (2 cm)']] };
 const RANGES = { truedepth: [5, 100], lidar: [10, 500] };   // slider limits in cm
 let settings = null, modeTouched = false, sendTimer = null;

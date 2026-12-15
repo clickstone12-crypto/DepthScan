@@ -32,11 +32,11 @@ o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
 # Defaults per sensor. Distances are meters.
 PRESETS = {
     "truedepth": {
-        "voxel": 0.001,       # 1 mm voxels
+        "voxel": 0.002,       # 2 mm voxels (the iPhone 13 TrueDepth is noisier than that anyway)
         "block_res": 8,
         "block_count": 30000,
         "depth_min": 0.10,
-        "depth_max": 0.45,    # ignore anything farther than this (background)
+        "depth_max": 0.60,    # ignore anything farther than this (background)
         "trunc": 4.0,         # truncation distance, in voxels
         "odo_thr": 0.01,      # max point distance for ICP correspondences
         "min_fitness": 0.6,   # share of overlapping pixels whose depth must agree with the model
@@ -210,6 +210,9 @@ class Reconstructor:
         self.overrides = {"truedepth": {}, "lidar": {}}
         self.paused = False
         self.up_choice = "auto"
+        # "plane" is depth-only ICP. "hybrid" adds the color image; in theory it helps on
+        # flat scenes, but on recorded iPhone scans it tracked far worse, so it's off.
+        self.method = os.environ.get("DEPTHSCAN_ICP", "plane")
         self.gyro = GyroCalibrator(calib_path)
         self._clear()
 
@@ -228,6 +231,7 @@ class Reconstructor:
         self.pivot_depth = 0.3        # typical distance to what you're scanning
         self.up_sum = np.zeros(3)
         self.ghost = None
+        self.lost_run = 0
         self.stats = {"frames": 0, "integrated": 0, "lost": 0, "recovered": 0,
                       "tracking": "waiting", "fitness": 0.0, "fps": 0.0, "ms": 0,
                       "mode": None, "aim": None, "speed": 0, "imgRot": None}
@@ -242,6 +246,7 @@ class Reconstructor:
     def reset(self):
         with self.lock:
             self._clear()
+            self.paused = False
             if not self.gyro.ready:
                 self.gyro.restart()
 
@@ -312,6 +317,7 @@ class Reconstructor:
             if ok:
                 if self.stats["tracking"] == "lost":
                     self.stats["recovered"] += 1
+                self.lost_run = 0
                 self.T = T
                 self.T_good = T
                 self.A_good = A
@@ -320,16 +326,33 @@ class Reconstructor:
                 self.stats["aim"] = None
                 if mode == "truedepth" and A is not None and self.gyro.add(T[:3, :3], A):
                     self.stats["calibratedNow"] = True
-                if not self.paused:
+                if not self.paused or self.stats["integrated"] == 0:
                     self._set_pose(T)
                     self.model.integrate(self.input_frame, scale, p["depth_max"], p["trunc"])
                     self.frame_id += 1
                     self.stats["integrated"] += 1
-                self._raycast(T, p, scale)
+                # Tracking already rendered the model from T to check the match. Raycasting
+                # is the slowest step, so only re-render to pick up the newly added frame
+                # every few frames (and for LiDAR, which skips that check).
+                if mode == "lidar" or self.ray_pose is None or self.stats["integrated"] % 4 == 1 \
+                        or not np.allclose(T, self.ray_pose, atol=1e-6):
+                    self._raycast(T, p, scale)
             else:
                 self.stats["lost"] += 1
                 self.stats["tracking"] = "lost"
                 self.stats["aim"] = self._aim(A)
+                self.lost_run += 1
+                # Lost almost right away (you moved before there was much model to hold on
+                # to, or started pointed at the wrong thing): start over from this view
+                # rather than making you find a view you barely saw.
+                if mode == "truedepth" and self.stats["integrated"] < 30 and self.lost_run >= 8:
+                    keep = {k: self.stats[k] for k in ("frames", "lost", "recovered")}
+                    self._clear()
+                    self._configure(mode, w, h, K)
+                    self.stats.update(keep)
+                    self.stats["restarted"] = True
+                    self._finish(t_start)
+                    return dict(self.stats)
 
             self._update_up(mode, g_dev)
             self.ghost = self._ghost_image(scale)
@@ -340,9 +363,13 @@ class Reconstructor:
         self.model.update_frame_pose(self.frame_id, o3c.Tensor(T))
 
     def _raycast(self, T, p, scale):
+        if self.stats["integrated"] == 0:   # empty model: nothing to render (Open3D errors out)
+            self.ray_pose = None
+            self.ray_valid = np.zeros(self.shape, bool)
+            return
         self._set_pose(T)
         self.model.synthesize_model_frame(
-            self.raycast_frame, scale, p["depth_min"], p["depth_max"], p["trunc"], False)
+            self.raycast_frame, scale, p["depth_min"], p["depth_max"], p["trunc"], self.method == "hybrid")
         self.ray_pose = T.copy()
         self.ray_valid = self.raycast_frame.get_data("depth").cpu().numpy()[..., 0] > 0
 
@@ -385,14 +412,25 @@ class Reconstructor:
         lost = self.stats["tracking"] == "lost"
         if self.ray_pose is None or not np.allclose(guess, self.ray_pose, atol=1e-6):
             self._raycast(guess, p, scale)
-        try:
-            # When lost, search wider but demand a better match before trusting it.
-            res = self.model.track_frame_to_model(
-                self.input_frame, self.raycast_frame, scale, p["depth_max"],
-                p["odo_thr"] * (3 if lost else 1))
-        except Exception:
-            return False, guess, 0.0
-        delta = res.transformation.cpu().numpy()
+        delta = None
+        # Open3D runs ICP coarse-to-fine on an image pyramid. With a small object in a
+        # 320x240 frame the coarsest level has too few points and the solve fails
+        # ("singular 6x6 system"), so retry with fewer levels before giving up.
+        for levels in self._pyramids():
+            try:
+                # When lost, search wider but demand a better match before trusting it.
+                res = self.model.track_frame_to_model(
+                    self.input_frame, self.raycast_frame, scale, p["depth_max"],
+                    p["odo_thr"] * (3 if lost else 1), self._method(), levels)
+                delta = res.transformation.cpu().numpy()
+                break
+            except Exception:
+                continue
+        if delta is None:
+            # ICP couldn't run at all; if the phone barely moved the guess may still be right.
+            match, coverage = self._agreement(guess, p, scale)
+            need = p["min_fitness"] + (0.1 if lost else 0.0)
+            return match >= need + 0.1 and coverage >= 0.3, guess, match
         jump = float(np.linalg.norm(delta[:3, 3]))
         if jump > p["max_jump"] * (3 if lost else 1) or rot_angle(delta[:3, :3]) > math.radians(25 if lost else 15):
             return False, guess, 0.0
@@ -400,6 +438,16 @@ class Reconstructor:
         match, coverage = self._agreement(T, p, scale)
         need = p["min_fitness"] + (0.1 if lost else 0.0)
         return match >= need and coverage >= 0.3, T, match
+
+    def _method(self):
+        M = o3d.t.pipelines.odometry.Method
+        return M.Hybrid if self.method == "hybrid" else M.PointToPlane
+
+    def _pyramids(self):
+        C = o3d.t.pipelines.odometry.OdometryConvergenceCriteria
+        if self.shape[1] >= 640:
+            return [[C(10), C(5), C(3)], [C(10), C(5)], [C(15)]]
+        return [[C(10), C(5)], [C(15)]]
 
     def _agreement(self, T, p, scale):
         """Render the model from T and compare with this frame's depth.

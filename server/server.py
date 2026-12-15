@@ -194,6 +194,7 @@ def status_msg():
               "goodPose": T_good.T.reshape(-1).round(5).tolist(),
               "settings": {m: recon.params(m) for m in ("truedepth", "lidar")}})
     s.pop("calibratedNow", None)
+    s.pop("restarted", None)
     return json.dumps(s)
 
 
@@ -212,6 +213,9 @@ def worker():
         try:
             stats = recon.process(header, depth, rgb)
             n += 1
+            if recon.stats.pop("restarted", False):
+                post(json.dumps({"type": "cleared"}))
+                log("Lost tracking right at the start, so started over from the current view.")
             if stats.pop("calibratedNow", False):
                 recon.stats.pop("calibratedNow", None)
                 log("Gyro calibrated and saved. Tracking will use the gyro from now on.")
