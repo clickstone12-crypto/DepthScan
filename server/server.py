@@ -196,6 +196,7 @@ def status_msg():
               "settings": {m: recon.params(m) for m in ("truedepth", "lidar")}})
     s.pop("calibratedNow", None)
     s.pop("restarted", None)
+    s.pop("hint", None)
     return json.dumps(s)
 
 
@@ -217,6 +218,8 @@ def worker():
             if recon.stats.pop("restarted", False):
                 post(json.dumps({"type": "cleared"}))
                 log("Lost tracking right at the start, so started over from the current view.")
+            if recon.stats.pop("hint", None):
+                log(stats["hint"])
             if stats.get("how"):
                 how = {"gyro": "using the gyro", "keyframe": "from a saved viewpoint",
                        "search": "by searching the whole model"}[stats["how"]]

@@ -50,6 +50,7 @@ PRESETS = {
         "odo_thr": 0.01,      # max point distance for ICP correspondences
         "min_fitness": 0.6,   # share of overlapping pixels whose depth must agree with the model
         "max_jump": 0.03,     # a correction bigger than this counts as lost
+        "object_moves": 0.0,  # 1 = the object turns (turntable, your own head) and the phone stays put
         "background": 1.0,    # 1 = also track against the room behind/around the object
         "track_max": 1.2,     # how far the room volume reaches
         "room_voxel": 0.01,
@@ -64,6 +65,7 @@ PRESETS = {
         "odo_thr": 0.07,
         "min_fitness": 0.0,
         "max_jump": 1.0,
+        "object_moves": 0.0,
         "background": 0.0,    # ARKit tracks LiDAR scans itself
         "track_max": 3.0,
         "room_voxel": 0.02,
@@ -92,6 +94,27 @@ def quat_to_R(q):
 
 def rot_angle(R):
     return math.acos(max(-1.0, min(1.0, (np.trace(R) - 1) / 2)))
+
+
+def so3_log(R):
+    """Rotation matrix -> rotation vector (axis * angle)."""
+    ang = rot_angle(R)
+    if ang < 1e-9:
+        return np.zeros(3)
+    w = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
+    if math.pi - ang < 1e-4:   # near 180°: fall back to the diagonal
+        axis = np.sqrt(np.clip((np.diag(R) + 1) / 2, 0, 1))
+        return axis * ang
+    return w / (2 * math.sin(ang)) * ang
+
+
+def so3_exp(v):
+    ang = float(np.linalg.norm(v))
+    if ang < 1e-12:
+        return np.eye(3)
+    k = v / ang
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + math.sin(ang) * K + (1 - math.cos(ang)) * K @ K
 
 
 def rotation_between(a, b):
@@ -325,6 +348,10 @@ class Reconstructor:
         self.keyframes = []           # [(T, A)] spread over the scan, for relocalizing
         self.lidar_t0 = None
         self.t_good = None
+        self.anchor = None            # (R_world_cam, A) at the start: ties ICP rotation to the gyro
+        self.A_now = None
+        self.gyro_disagree = 0
+        self.object_moves = False
         self.t_now = 0.0
         self.R_gyro = None
         self.pivot_depth = 0.3        # typical distance to what you're scanning
@@ -360,7 +387,7 @@ class Reconstructor:
     def set_settings(self, mode, values):
         """Live settings from the viewer. voxel and background changes apply on the next reset."""
         allowed = {"voxel", "depth_min", "depth_max", "min_fitness", "max_jump", "odo_thr",
-                   "background", "track_max"}
+                   "background", "track_max", "object_moves"}
         with self.lock:
             for k, v in values.items():
                 if k in allowed and v is not None:
@@ -370,7 +397,8 @@ class Reconstructor:
         p = self.params(mode)
         self.K = np.asarray(K, dtype=np.float64)
         self.fine = Volume(p["voxel"], p["block_res"], p["block_count"], K, w, h, p["trunc"])
-        if p["background"]:
+        self.object_moves = bool(p["object_moves"])
+        if p["background"] and not self.object_moves:
             self.room = Volume(p["room_voxel"], 8, 12000, K, w, h, 4.0)
         else:
             self.room = self.fine
@@ -411,6 +439,7 @@ class Reconstructor:
             self.stats["frames"] += 1
             self.stats["how"] = None
             self.t_now = float(header.get("t", 0.0))
+            self.A_now = A
             self.R_gyro = self._gyro_rotation(A)
 
             # Object depth: just the scan range. Room depth: out to the room volume's reach.
@@ -445,6 +474,11 @@ class Reconstructor:
                 self.lost_run = 0
                 if mode == "truedepth" and self.separate_room:
                     T = self._refine(T, p, scale, n_obj)
+                if mode == "truedepth":
+                    if self.anchor is None and A is not None and self.use_gyro:
+                        self.anchor = (T[:3, :3].copy(), A)
+                    T = self._pull_to_gyro(T)
+                    self.gyro_disagree = max(0, self.gyro_disagree - 1)
                 self.T = T
                 self.T_good = T
                 self.A_good = A
@@ -453,7 +487,8 @@ class Reconstructor:
                     self.pivot_depth = float(np.median(d_obj[d_obj > 0])) / scale
                 self.stats["tracking"] = "paused" if self.paused else "ok"
                 self.stats["aim"] = None
-                if mode == "truedepth" and A is not None and self.gyro.add(T[:3, :3], A):
+                if mode == "truedepth" and not self.object_moves and A is not None \
+                        and self.gyro.add(T[:3, :3], A):
                     self.stats["calibratedNow"] = True
                 first = self.room.integrated == 0
                 if not self.paused or first:
@@ -472,6 +507,10 @@ class Reconstructor:
             else:
                 self.stats["lost"] += 1
                 self.stats["tracking"] = "lost"
+                if self.gyro_disagree >= 6 and not self.stats.get("hinted"):
+                    self.stats["hinted"] = True
+                    self.stats["hint"] = ("The view is turning but the phone isn't. If you're turning the object "
+                                          "or your own head, set \"What's moving\" to \"The object\" and clear the scan.")
                 self.stats["aim"] = self._aim(A)
                 self.lost_run += 1
                 # Lost almost right away (you moved before there was much model to hold on
@@ -505,9 +544,15 @@ class Reconstructor:
 
     # ---------- tracking ----------
 
+    @property
+    def use_gyro(self):
+        # When the object turns instead of the phone, the gyro says nothing about the
+        # camera's pose relative to the object, so leave it out of tracking.
+        return self.gyro.ready and not self.object_moves
+
     def _gyro_rotation(self, A):
         """Camera rotation now (world frame) according to the gyro, or None."""
-        if self.gyro.ready and A is not None and self.A_good is not None:
+        if self.use_gyro and A is not None and self.A_good is not None:
             return self.T_good[:3, :3] @ self.gyro.camera_rel(self.A_good, A)
         return None
 
@@ -531,6 +576,23 @@ class Reconstructor:
             out += [orbit, turn]
         out.append(self.T_good.copy())
         return out
+
+    def _gyro_absolute(self):
+        """Camera rotation according to the gyro since the start of the scan."""
+        if not self.use_gyro or self.anchor is None or self.A_now is None:
+            return None
+        R0, A0 = self.anchor
+        return R0 @ self.gyro.camera_rel(A0, self.A_now)
+
+    def _pull_to_gyro(self, T):
+        """Nudge the tracked rotation a little toward the gyro's every frame, so ICP's
+        tiny per-frame errors can't pile up into a tilted, drifting scan."""
+        R_abs = self._gyro_absolute()
+        if R_abs is None:
+            return T
+        T = T.copy()
+        T[:3, :3] = T[:3, :3] @ so3_exp(0.05 * so3_log(T[:3, :3].T @ R_abs))
+        return T
 
     def _keyframe(self, T, A):
         """Remember poses spread over the scan, to relocalize from later."""
@@ -593,6 +655,11 @@ class Reconstructor:
         if self.R_gyro is not None:
             if rot_angle(T[:3, :3].T @ self.R_gyro) > math.radians(10 if lost else 5):
                 return False
+        R_abs = self._gyro_absolute()
+        if R_abs is not None and rot_angle(T[:3, :3].T @ R_abs) > math.radians(15):
+            # Small per-frame errors can add up; the gyro's own drift is far smaller.
+            self.gyro_disagree += 1
+            return False
         if not lost and self.t_good is not None and self.t_now > self.t_good:
             dt = min(self.t_now - self.t_good, 1.0)
             if np.linalg.norm(T[:3, 3] - self.T_good[:3, 3]) > 0.02 + 0.8 * dt:
@@ -686,7 +753,7 @@ class Reconstructor:
 
     def _aim(self, A):
         """While lost: which way to point the phone to get back to the last good view."""
-        if not (self.gyro.ready and A is not None and self.A_good is not None):
+        if not (self.use_gyro and A is not None and self.A_good is not None):
             return None
         R = self.gyro.camera_rel(self.A_good, A)   # now, relative to the last good camera
         f = R[:, 2]                                 # where the camera looks now, in old image axes
@@ -717,7 +784,9 @@ class Reconstructor:
         ang = math.degrees(math.atan2(g_cam[1], g_cam[0]))
         self.stats["imgRot"] = int(round((90 - ang) / 90.0)) % 4 * 90
         if mode == "truedepth" and self.stats["tracking"] in ("ok", "paused"):
-            self.up_sum += -(self.T[:3, :3] @ g_cam)
+            # If the object turns, its own "up" only matches gravity at the start.
+            if not self.object_moves or self.stats["integrated"] <= 1:
+                self.up_sum += -(self.T[:3, :3] @ g_cam)
 
     def up_vector(self):
         """World 'up' for display and export."""

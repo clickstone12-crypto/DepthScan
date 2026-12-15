@@ -66,6 +66,10 @@ start using the phone's cellular data for everything.
   depth camera (the Gyro line in the viewer counts to 10; tilt up and down as well as side to
   side). It's saved, and after that the gyro predicts motion, recovers lost tracking, and works
   out which way is up.
+- **What's moving?** Pick "The phone" when the object sits still and you move around it
+  (the gyro and room tracking help here). Pick "The object" for a turntable or for turning your
+  own head in front of the phone: then the gyro and background would only confuse tracking, so
+  they're switched off. If you turn your head in phone mode, the log suggests switching.
 - **Room tracking:** besides the fine object model, the server keeps a coarse model of the desk
   and background (out to "Room reach") and tracks the phone against that, so there's much more
   to lock onto. "Farthest" still decides what ends up in your export. Turn it off if the

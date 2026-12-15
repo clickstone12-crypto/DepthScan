@@ -101,6 +101,13 @@
 
   <div>
     <h2>Scan</h2>
+    <div class="row" style="margin-bottom:8px">
+      <label for="moving">What's moving?</label>
+      <select id="moving">
+        <option value="0">The phone (object stays still)</option>
+        <option value="1">The object (turntable, or turning your head)</option>
+      </select>
+    </div>
     <div class="row">
       <button id="clear">Clear scan</button>
       <button id="pause">Pause</button>
@@ -361,6 +368,7 @@ function fillSettings() {
   for (const id of ['dmin', 'dmax']) { $(id).min = lo; $(id).max = hi; $(id).step = m === 'lidar' ? 5 : 1; }
   $('dmin').value = Math.round(p.depth_min * 100); $('dmax').value = Math.round(p.depth_max * 100);
   $('bg').checked = !!p.background; $('reach').value = Math.round(p.track_max * 100);
+  $('moving').value = p.object_moves ? '1' : '0'; $('moving').disabled = m === 'lidar';
   $('bg').disabled = m === 'lidar'; $('reachRow').style.opacity = p.background ? 1 : 0.4;
   $('voxel').innerHTML = VOXELS[m].map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
   $('voxel').value = String(p.voxel);
@@ -376,11 +384,19 @@ function pushSettings() {
   clearTimeout(sendTimer);
   sendTimer = setTimeout(() => send({ cmd: 'settings', mode: $('mode').value, values: {
     depth_min: $('dmin').value / 100, depth_max: $('dmax').value / 100, voxel: parseFloat($('voxel').value),
-    background: $('bg').checked ? 1 : 0, track_max: $('reach').value / 100 } }), 150);
+    background: $('bg').checked ? 1 : 0, track_max: $('reach').value / 100,
+    object_moves: Number($('moving').value) } }), 150);
 }
 $('dmin').oninput = $('dmax').oninput = pushSettings;
 $('voxel').onchange = pushSettings;
 $('reach').oninput = pushSettings;
+$('moving').onchange = () => {
+  pushSettings();
+  setTimeout(() => send({ cmd: 'reset' }), 250);   // takes effect from a fresh scan
+  addLog($('moving').value === '1'
+    ? 'Object-turns mode: keep the phone still and turn the object (or your head). The gyro and room tracking are off.'
+    : 'Phone-moves mode: keep the object still and move the phone around it.');
+};
 $('bg').onchange = () => { $('reachRow').style.opacity = $('bg').checked ? 1 : 0.4; pushSettings(); };
 $('mode').onchange = () => { modeTouched = true; fillSettings(); };
 $('up').onchange = () => send({ cmd: 'up', value: $('up').value });
