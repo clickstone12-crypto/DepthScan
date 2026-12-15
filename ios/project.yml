@@ -30,6 +30,11 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         UILaunchScreen: {}
+        UIUserInterfaceStyle: Dark
+        UIAppFonts:
+          - Oswald.ttf
+          - ShareTechMono-Regular.ttf
+          - CormorantGaramond.ttf
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

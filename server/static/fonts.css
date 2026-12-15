@@ -1,0 +1,5 @@
+/* Fonts from the Stonewall asset pack. Oswald, Share Tech Mono, Cormorant Garamond: SIL OFL 1.1. Special Elite: Apache 2.0. */
+@font-face { font-family: 'Oswald'; font-weight: 400 700; font-display: swap; src: url(fonts/Oswald.woff2) format('woff2'); }
+@font-face { font-family: 'Share Tech Mono'; font-weight: 400; font-display: swap; src: url(fonts/ShareTechMono-400.woff2) format('woff2'); }
+@font-face { font-family: 'Cormorant Garamond'; font-weight: 300 700; font-display: swap; src: url(fonts/CormorantGaramond.woff2) format('woff2'); }
+@font-face { font-family: 'Special Elite'; font-weight: 400; font-display: swap; src: url(fonts/SpecialElite-400.woff2) format('woff2'); }
