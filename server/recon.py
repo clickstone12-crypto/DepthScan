@@ -36,6 +36,8 @@ import numpy as np
 import open3d as o3d
 import open3d.core as o3c
 
+from corrections import DepthBias, Rectifier, clean, load_calib, normalized_radius, save_calib
+
 o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
 
 # Defaults per sensor. Distances are meters.
@@ -161,8 +163,7 @@ class GyroCalibrator:
         self.C = None
         self.conv = 0
         try:
-            with open(path) as f:
-                d = json.load(f)["truedepth"]
+            d = load_calib(path)["truedepth"]
             self.C = np.array(d["C"], float)
             self.conv = int(d["conv"])
         except (OSError, KeyError, ValueError, TypeError):
@@ -183,7 +184,7 @@ class GyroCalibrator:
         self.C = None
         self.restart()
         try:
-            os.remove(self.path)
+            save_calib(self.path, "truedepth", None)
         except OSError:
             pass
 
@@ -222,9 +223,8 @@ class GyroCalibrator:
         if best < math.radians(4) and second > 2.0 * best:
             self.C, self.conv = CANDIDATES[order[0]]
             try:
-                with open(self.path, "w") as f:
-                    json.dump({"truedepth": {"C": self.C.tolist(), "conv": int(self.conv),
-                                             "error_deg": round(math.degrees(best), 2)}}, f, indent=1)
+                save_calib(self.path, "truedepth", {"C": self.C.tolist(), "conv": int(self.conv),
+                                                    "error_deg": round(math.degrees(best), 2)})
             except OSError:
                 pass
             return True
@@ -242,6 +242,10 @@ class GyroCalibrator:
         return f"learning {min(self.n, self.NEEDED)}/{self.NEEDED}"
 
 
+WSCALE = 32.0      # weighted volumes store weight x 32 in Open3D's UInt16 weight field
+WMAX = 25.0        # cap on accumulated weight, so later (better) views can still change things
+
+
 class Volume:
     """One TSDF volume plus the Open3D frames used to feed and render it."""
 
@@ -249,6 +253,7 @@ class Volume:
         dev = o3c.Device("CPU:0")
         Kt = o3c.Tensor(np.asarray(K, dtype=np.float64))
         self.voxel = voxel
+        self.block_res = int(block_res)
         self.trunc = trunc
         self.model = o3d.t.pipelines.slam.Model(voxel, int(block_res), int(block_count),
                                                 o3c.Tensor(np.eye(4)), dev)
@@ -263,8 +268,14 @@ class Volume:
         self.n_valid = 0
         self.cloud = None            # cached point cloud + features for global relocalization
         self.cloud_at = -1
+        self.K = np.asarray(K, dtype=np.float64)
+        self.Kt = Kt
+        self.weighted = False        # True once integrate_weighted has been used
+        self.blocks = None           # blocks touched by the last weighted integration
+        self._blank_color = None
 
     def set_input(self, d, rgb):
+        self.rgb = rgb
         self.depth = d
         self.valid = d > 0
         self.n_valid = int(np.count_nonzero(self.valid))
@@ -276,13 +287,158 @@ class Volume:
         self.model.integrate(self.input, scale, dmax, self.trunc)
         self.integrated += 1
 
+    def integrate_weighted(self, T, scale, dmax, quality, free_depth=None):
+        """TSDF fusion where each pixel counts by its quality instead of 1.
+
+        - Straight-on, close, central readings outweigh grazing, far, edge ones, so a
+          second, better pass over the same spot sharpens it.
+        - Weight is capped (WMAX), so the model never stops listening to new views.
+        - Where a confident new view says the surface isn't where the model has it
+          (it moved, or the first pass was wrong), the old evidence is cut back hard,
+          so the new view overwrites it within a frame or two.
+        free_depth: the frame's full-range depth. Where it shows the camera looking
+        straight past a spot (to something beyond the scan range), that spot is free
+        space, even though nothing in range was measured there.
+        Written straight into Open3D's voxel arrays; same layout its own integrate uses.
+        """
+        free = self.depth if free_depth is None else free_depth
+        self.weighted = True
+        self.last_T = T.copy()
+        vbg = self.model.voxel_grid
+        img = o3d.t.geometry.Image(o3c.Tensor(self.depth))
+        ext = o3c.Tensor(np.linalg.inv(T))
+        blocks = vbg.compute_unique_block_coordinates(img, self.Kt, ext, scale, dmax, self.trunc)
+        hm = vbg.hashmap()
+        carve = self._free_space_blocks(hm, T, scale, free)
+        hm.activate(blocks)
+        self.blocks = blocks
+        if carve is not None and len(carve):
+            # Also revisit blocks the camera now sees straight through: whatever the model
+            # had there is gone (or was wrong), and this is what lets a new pass erase it.
+            blocks = o3c.Tensor(np.unique(np.concatenate([blocks.numpy(), carve]), axis=0))
+        buf, _ = hm.find(blocks)
+        coords, flat = vbg.voxel_coordinates_and_flattened_indices(buf)
+        X = coords.numpy()
+        idx = flat.numpy().reshape(-1)
+        R32 = T[:3, :3].astype(np.float32)
+        Xc = (X - T[:3, 3].astype(np.float32)) @ R32          # world -> camera
+        z = Xc[:, 2]
+        h, w = self.shape
+        fx, fy, cx, cy = (np.float32(self.K[0, 0]), np.float32(self.K[1, 1]),
+                          np.float32(self.K[0, 2]), np.float32(self.K[1, 2]))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            # floor, not round: matches Open3D's own integrate and raycast
+            u = np.floor(Xc[:, 0] / z * fx + cx)
+            v = np.floor(Xc[:, 1] / z * fy + cy)
+        ok = (z > 1e-4) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        pix = (v[ok] * w + u[ok]).astype(np.int64)
+        z, idx = z[ok], idx[ok]
+        dm = self.depth.reshape(-1)[pix].astype(np.float32) / scale
+        df = free.reshape(-1)[pix].astype(np.float32) / scale
+        trunc_m = np.float32(self.trunc * self.voxel)
+        sdf = dm - z
+
+        tsdf = vbg.attribute("tsdf").numpy().reshape(-1)
+        wgt = vbg.attribute("weight").numpy().reshape(-1)
+        col = vbg.attribute("color").numpy().reshape(-1, 3)
+        w_now = wgt[idx]
+        # Measured here: anything from just behind the surface outward. Free space far in
+        # front only matters where the model already has something to correct.
+        measured = (dm > 0) & (sdf >= -trunc_m) & ((sdf <= trunc_m) | (w_now > 0))
+        # No usable in-range reading, but the ray clearly went past this voxel (to something
+        # beyond the scan range, or a reading the cleaner kept for free space only).
+        through = (dm == 0) & (df > 0) & (w_now > 0) & (z < np.minimum(df, dmax) - trunc_m - 2 * self.voxel)
+        use = measured | through
+        if not use.any():
+            self.integrated += 1
+            return
+        sel = idx[use]
+        pix_u = pix[use]
+        through = through[use]
+        q = quality.reshape(-1)[pix_u]
+        q = np.where(through, np.float32(0.5), q)
+        keep = q > 0
+        sel, pix_u, through, q = sel[keep], pix_u[keep], through[keep], q[keep]
+        t_new = np.where(through, np.float32(1.0), np.clip(sdf[use][keep] / trunc_m, -1.0, 1.0)).astype(np.float32)
+
+        w_old = wgt[sel].astype(np.float32) / WSCALE
+        t_old = tsdf[sel]
+        # One side says "empty space here" and the other says "surface here": not noise,
+        # something moved or was removed, so the old reading gives way fast. Two readings
+        # that both put a surface nearby just average (that's noise or a tiny pose error,
+        # and averaging is what makes a second pass sharper).
+        conflict = ((w_old >= 1.0) & (np.abs(t_new - t_old) > 0.8) & (q > 0.35)
+                    & ((t_new >= 0.99) | (t_old >= 0.99)))
+        w_old[conflict] *= 0.35
+        w_sum = w_old + q
+        tsdf[sel] = (t_old * w_old + t_new * q) / w_sum
+        near = np.abs(t_new) < 1.0                     # colour only matters near the surface
+        if near.any():
+            sn = sel[near]
+            rgb = self.rgb.reshape(-1, 3)[pix_u[near]].astype(np.float32)
+            wo, ws = w_old[near][:, None], w_sum[near][:, None]
+            col[sn] = np.clip(np.rint((col[sn].astype(np.float32) * wo + rgb * q[near][:, None]) / ws), 0, 255)
+        wgt[sel] = np.clip(np.rint(np.minimum(w_sum, WMAX) * WSCALE), 1, 65535)
+        self.integrated += 1
+        self.conflicts = int(conflict.sum())
+
+    def _free_space_blocks(self, hm, T, scale, free):
+        """Existing blocks that lie clearly in front of what this frame sees."""
+        if self.integrated == 0:
+            return None
+        act = hm.active_buf_indices().to(o3c.int64)
+        if act.shape[0] == 0:
+            return None
+        keys = hm.key_tensor()[act].numpy()
+        size = self.block_res * self.voxel
+        centers = (keys.astype(np.float64) + 0.5) * size
+        Xc = (centers - T[:3, 3]) @ T[:3, :3]
+        z = Xc[:, 2]
+        h, w = self.shape
+        with np.errstate(divide="ignore", invalid="ignore"):
+            u = np.floor(Xc[:, 0] / z * self.K[0, 0] + self.K[0, 2])
+            v = np.floor(Xc[:, 1] / z * self.K[1, 1] + self.K[1, 2])
+        ok = (z > 0.05) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        if not ok.any():
+            return None
+        dm = np.zeros(len(z), np.float32)
+        dm[ok] = free[v[ok].astype(int), u[ok].astype(int)] / scale
+        margin = self.trunc * self.voxel + size * 0.9
+        front = ok & (dm > 0) & (z < dm - margin)
+        return keys[front].astype(np.int32)
+
+    def weight_threshold(self, observations):
+        """Open3D extraction threshold for 'seen about this many times'."""
+        return observations * (WSCALE * 0.6 if self.weighted else 1.0)
+
     def raycast(self, T, scale, dmin, dmax):
         if self.integrated == 0:   # empty model: nothing to render (Open3D errors out)
             self.ray_pose = None
             self.ray_valid = np.zeros(self.shape, bool)
             return
-        self.model.update_frame_pose(self.integrated, o3c.Tensor(T))
-        self.model.synthesize_model_frame(self.ray, scale, dmin, dmax, self.trunc, False)
+        if self.weighted:
+            # Model.synthesize_model_frame only knows blocks from Model.integrate, so render
+            # straight from the voxel grid. Near the last view, its blocks are enough;
+            # anywhere else (relocalizing), use every block in the model.
+            vbg = self.model.voxel_grid
+            near = self.ray_pose is not None and np.linalg.norm(T[:3, 3] - self.last_T[:3, 3]) < 0.05 \
+                and rot_angle(self.last_T[:3, :3].T @ T[:3, :3]) < math.radians(12)
+            if near and self.blocks is not None:
+                blocks = self.blocks
+            else:
+                hm = vbg.hashmap()
+                blocks = hm.key_tensor()[hm.active_buf_indices().to(o3c.int64)]
+            h, w = self.shape
+            res = vbg.ray_cast(blocks, self.Kt, o3c.Tensor(np.linalg.inv(T)), w, h, ["depth"],
+                               scale, dmin, dmax, self.weight_threshold(0.3), self.trunc, 8)
+            self.ray.set_data_from_image("depth", o3d.t.geometry.Image(res["depth"]))
+            if self._blank_color is None:
+                # Open3D's tracking reads the model frame's color even for depth-only ICP.
+                self._blank_color = o3d.t.geometry.Image(o3c.Tensor(np.zeros((h, w, 3), np.float32)))
+                self.ray.set_data_from_image("color", self._blank_color)
+        else:
+            self.model.update_frame_pose(self.integrated, o3c.Tensor(T))
+            self.model.synthesize_model_frame(self.ray, scale, dmin, dmax, self.trunc, False)
         self.ray_pose = T.copy()
         self.ray_valid = self.ray_depth() > 0
 
@@ -333,12 +489,16 @@ class Reconstructor:
         self.paused = False
         self.up_choice = "auto"
         self.gyro = GyroCalibrator(calib_path)
+        self.bias = DepthBias(calib_path)
+        self.rectifier = Rectifier()
+        self.closed = None            # last smoothed, closed mesh (world coordinates)
         self._clear()
 
     # ---------- setup ----------
 
     def _clear(self):
-        self.fine = None              # object volume (exported)
+        self.fine = None              # object volume for tracking: every raw reading, standard fusion
+        self.keep = None              # object volume that gets exported: cleaned, quality-weighted
         self.room = None              # coarse volume for tracking (may be the same object)
         self.mode = None
         self.shape = None
@@ -349,12 +509,16 @@ class Reconstructor:
         self.lidar_t0 = None
         self.t_good = None
         self.anchor = None            # (R_world_cam, A) at the start: ties ICP rotation to the gyro
+        self.g_world = None           # gravity direction in the scan's frame, from the start
+        self.g_now = None
         self.A_now = None
         self.gyro_disagree = 0
         self.object_moves = False
         self.t_now = 0.0
         self.R_gyro = None
         self.pivot_depth = 0.3        # typical distance to what you're scanning
+        self.focus_sum = np.zeros(3)  # where the camera's been aimed (sum of points), for the closed mesh
+        self.focus_n = 0
         self.up_sum = np.zeros(3)
         self.ghost = None
         self.lost_run = 0
@@ -380,6 +544,7 @@ class Reconstructor:
     def reset(self):
         with self.lock:
             self._clear()
+            self.closed = None
             self.paused = False
             if not self.gyro.ready:
                 self.gyro.restart()
@@ -397,6 +562,7 @@ class Reconstructor:
         p = self.params(mode)
         self.K = np.asarray(K, dtype=np.float64)
         self.fine = Volume(p["voxel"], p["block_res"], p["block_count"], K, w, h, p["trunc"])
+        self.keep = Volume(p["voxel"], p["block_res"], p["block_count"], K, w, h, p["trunc"])
         self.object_moves = bool(p["object_moves"])
         if p["background"] and not self.object_moves:
             self.room = Volume(p["room_voxel"], 8, 12000, K, w, h, 4.0)
@@ -438,8 +604,11 @@ class Reconstructor:
             self.stats["speed"] = round(math.degrees(float(imu.get("rate", 0.0))))
             self.stats["frames"] += 1
             self.stats["how"] = None
+            depth_u16, depth_fuse, rgb, quality = self._correct(mode, header, depth_u16, rgb, scale)
             self.t_now = float(header.get("t", 0.0))
             self.A_now = A
+            self.g_now = g_dev
+            self.rate_now = float(imu.get("rate", 0.0))
             self.R_gyro = self._gyro_rotation(A)
 
             # Object depth: just the scan range. Room depth: out to the room volume's reach.
@@ -477,6 +646,8 @@ class Reconstructor:
                 if mode == "truedepth":
                     if self.anchor is None and A is not None and self.use_gyro:
                         self.anchor = (T[:3, :3].copy(), A)
+                        g0 = self._gravity_cam(self.g_now)
+                        self.g_world = None if g0 is None else T[:3, :3] @ g0
                     T = self._pull_to_gyro(T)
                     self.gyro_disagree = max(0, self.gyro_disagree - 1)
                 self.T = T
@@ -493,7 +664,17 @@ class Reconstructor:
                 first = self.room.integrated == 0
                 if not self.paused or first:
                     if n_obj >= 500 or not self.separate_room:
+                        # Two copies of the object: tracking locks on best to every raw
+                        # reading (steep and edge pixels included), while the one you see
+                        # and export gets only clean, quality-weighted readings.
                         self.fine.integrate(T, scale, p["depth_max"])
+                        df = depth_fuse.copy()
+                        df[(df < p["depth_min"] * scale) | (df > p["depth_max"] * scale)] = 0
+                        self.keep.set_input(df, rgb)
+                        q = np.where(df > 0, quality, 0).astype(np.float32)
+                        self.keep.integrate_weighted(T, scale, p["depth_max"], q, self.free_depth)
+                        self.focus_sum += T[:3, :3] @ np.array([0.0, 0.0, self.pivot_depth]) + T[:3, 3]
+                        self.focus_n += 1
                     if self.separate_room:
                         self.room.integrate(T, scale, hi)
                     self.stats["integrated"] += 1
@@ -530,6 +711,33 @@ class Reconstructor:
             self.ghost = self._ghost_image(scale)
             self._finish(t_start)
             return dict(self.stats)
+
+    def _correct(self, mode, header, depth_u16, rgb, scale):
+        """Lens rectification, cleaning, learned depth bias. Returns (depth, rgb, quality)."""
+        h, w = depth_u16.shape
+        if mode == "truedepth":
+            flat = self.rectifier.remap(header, w, h)
+            if flat is not None:
+                depth_u16 = Rectifier.apply(depth_u16, flat)
+                rgb = Rectifier.apply(np.ascontiguousarray(rgb), flat)
+            self.stats["lens"] = "corrected" if flat is not None else "no table from phone (update the app)"
+        z = depth_u16.astype(np.float32) / scale
+        rn = normalized_radius(w, h, self.K)
+        if mode == "truedepth":
+            zf, quality, P, _, zfree = clean(z, self.K, border=0.04, max_angle=75, z_ref=0.3)
+            if self.stats["frames"] % 3 == 0:
+                if self.bias.observe(P, rn, (zf > 0) & (zf < 1.0)):
+                    self.stats["biasLearned"] = True
+            z = self.bias.correct(z, rn)
+            zf = self.bias.correct(zf, rn)
+            zfree = self.bias.correct(zfree, rn)
+            self.stats["bias"] = self.bias.status()
+        else:
+            zf, quality, _, _, zfree = clean(z, self.K, border=0.0, max_angle=80, z_ref=1.0)
+        to_u16 = lambda a: np.clip(np.rint(a * scale), 0, 65535).astype(np.uint16)
+        # Tracking keeps every reading (more geometry to lock onto); fusion gets the cleaned one.
+        self.free_depth = to_u16(zfree)
+        return to_u16(z), to_u16(zf), rgb, quality
 
     def _lidar_pose(self, header):
         pose = header.get("pose")
@@ -585,13 +793,30 @@ class Reconstructor:
         return R0 @ self.gyro.camera_rel(A0, self.A_now)
 
     def _pull_to_gyro(self, T):
-        """Nudge the tracked rotation a little toward the gyro's every frame, so ICP's
-        tiny per-frame errors can't pile up into a tilted, drifting scan."""
+        """Keep ICP's tiny per-frame rotation errors from piling up.
+
+        Tilt (which way is down) comes from the accelerometer and doesn't drift, so the
+        tracked camera's idea of gravity is pulled firmly (25 % a frame) onto the
+        measured one: this is what stops flat surfaces from slowly bending. Heading
+        comes from the gyro alone and drifts a little over minutes, so the overall
+        rotation is only nudged toward it (5 % a frame)."""
         R_abs = self._gyro_absolute()
         if R_abs is None:
             return T
         T = T.copy()
-        T[:3, :3] = T[:3, :3] @ so3_exp(0.05 * so3_log(T[:3, :3].T @ R_abs))
+        R = T[:3, :3] @ so3_exp(0.05 * so3_log(T[:3, :3].T @ R_abs))
+        g_cam = self._gravity_cam(self.g_now)
+        if g_cam is not None and self.g_world is not None:
+            g_track = R @ g_cam                     # gravity, as the tracked pose sees it
+            axis = np.cross(g_track, self.g_world)
+            s, c = np.linalg.norm(axis), float(np.dot(g_track, self.g_world))
+            if s > 1e-9:
+                # While the phone is swinging, the phone's gravity estimate lags a little,
+                # so lean on it less (and never by more than half a degree a frame).
+                still = min(1.0, max(0.0, (1.5 - getattr(self, "rate_now", 0.0)) / 1.2))
+                ang = min(math.atan2(s, c) * 0.25 * still, math.radians(0.5))
+                R = so3_exp(axis / s * ang) @ R
+        T[:3, :3] = R
         return T
 
     def _keyframe(self, T, A):
@@ -656,10 +881,19 @@ class Reconstructor:
             if rot_angle(T[:3, :3].T @ self.R_gyro) > math.radians(10 if lost else 5):
                 return False
         R_abs = self._gyro_absolute()
-        if R_abs is not None and rot_angle(T[:3, :3].T @ R_abs) > math.radians(15):
-            # Small per-frame errors can add up; the gyro's own drift is far smaller.
-            self.gyro_disagree += 1
-            return False
+        if R_abs is not None:
+            # Tilt comes from the accelerometer and never drifts, so it gets a tight
+            # limit. Heading comes from the gyro alone and drifts several degrees over
+            # a minute of waving, so it only catches answers that are badly wrong.
+            bad = rot_angle(T[:3, :3].T @ R_abs) > math.radians(25)
+            g_cam = self._gravity_cam(self.g_now)
+            if not bad and g_cam is not None and self.g_world is not None:
+                c = float(np.clip(np.dot(T[:3, :3] @ g_cam, self.g_world), -1.0, 1.0))
+                swing = min(getattr(self, "rate_now", 0.0), 1.5)   # gravity lags a fast swing
+                bad = math.acos(c) > math.radians(8 + 8 * swing)
+            if bad:
+                self.gyro_disagree += 1
+                return False
         if not lost and self.t_good is not None and self.t_now > self.t_good:
             dt = min(self.t_now - self.t_good, 1.0)
             if np.linalg.norm(T[:3, 3] - self.T_good[:3, 3]) > 0.02 + 0.8 * dt:
@@ -719,7 +953,7 @@ class Reconstructor:
         r = self.room
         try:
             if r.cloud is None or r.integrated - r.cloud_at > 20:
-                pc = r.model.extract_pointcloud(2.0).to_legacy().voxel_down_sample(vox)
+                pc = r.model.extract_pointcloud(r.weight_threshold(2.0)).to_legacy().voxel_down_sample(vox)
                 if len(pc.points) < 200:
                     return None
                 pc.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=vox * 2.5, max_nn=30))
@@ -837,10 +1071,11 @@ class Reconstructor:
     def points(self, max_points=80000):
         """Current object surface as (N,3) float32 positions in meters and (N,3) uint8 colors."""
         with self.lock:
-            if self.fine is None or self.fine.integrated == 0:
+            if self.keep is None or self.keep.integrated == 0:
                 return None
             try:
-                pcd = self.fine.model.extract_pointcloud(3.0 if self.fine.integrated > 3 else 1.0)
+                pcd = self.keep.model.extract_pointcloud(
+                    self.keep.weight_threshold(2.0 if self.keep.integrated > 3 else 0.5))
             except Exception:
                 return None
             if "positions" not in pcd.point or pcd.point.positions.shape[0] == 0:
@@ -855,22 +1090,48 @@ class Reconstructor:
             pos, col = pos[idx], col[idx]
         return pos, col
 
-    def export(self, path, keep_biggest=True):
-        """Write the object mesh to path (.stl, .obj or .ply). Millimeters, Z up, bottom at Z = 0."""
+    def raw_mesh(self):
+        """The fused object surface as it is (meters, world frame)."""
         with self.lock:
-            if self.fine is None or self.fine.integrated == 0:
+            if self.keep is None or self.keep.integrated == 0:
                 raise RuntimeError("Nothing scanned yet")
-            mesh = self.fine.model.extract_trianglemesh(3.0).to_legacy()
-            up = self.up_vector()
+            mesh = self.keep.model.extract_trianglemesh(self.keep.weight_threshold(2.0)).to_legacy()
         if len(mesh.triangles) == 0:
             raise RuntimeError("Mesh is empty, scan a bit more")
+        return mesh
+
+    def build_closed(self, cut_table=True, keep_biggest=True, detail=9):
+        """Smooth, closed version of the scan; kept for viewing and export."""
+        import mesher
+        mesh = self.raw_mesh()
+        with self.lock:
+            # Only trust "up" if we've actually measured it (or you picked it); otherwise
+            # let the mesher go by the data alone.
+            known = self.mode == "lidar" or self.up_choice in MANUAL_UP or np.linalg.norm(self.up_sum) > 1e-6
+            up = self.up_vector() if known else None
+            focus = self.focus_sum / self.focus_n if self.focus_n else None
+        closed, info = mesher.build_closed(mesh, up, cut_table=cut_table, keep_biggest=keep_biggest,
+                                           detail=detail, focus=focus)
+        self.closed = closed
+        return closed, info
+
+    def export(self, path, keep_biggest=True, closed=False):
+        """Write the object mesh to path (.stl, .obj or .ply). Millimeters, Z up, bottom at Z = 0."""
+        if closed:
+            if self.closed is None:
+                raise RuntimeError("Build the closed mesh first")
+            import open3d as _o3d
+            mesh = _o3d.geometry.TriangleMesh(self.closed)
+            keep_biggest = False
+        else:
+            mesh = self.raw_mesh()
+        with self.lock:
+            up = self.up_vector()
+            focus = self.focus_sum / self.focus_n if self.focus_n else None
 
         if keep_biggest:
-            clusters, counts, _ = mesh.cluster_connected_triangles()
-            clusters = np.asarray(clusters)
-            counts = np.asarray(counts)
-            mesh.remove_triangles_by_mask(clusters != int(counts.argmax()))
-            mesh.remove_unreferenced_vertices()
+            import mesher
+            mesher._keep_biggest(mesh, focus)
 
         mesh.rotate(rotation_between(up, [0, 0, 1]), center=(0, 0, 0))
         mesh.scale(1000.0, center=(0, 0, 0))   # STL has no units; Fusion assumes mm
@@ -884,4 +1145,5 @@ class Reconstructor:
         if not o3d.io.write_triangle_mesh(path, mesh):
             raise RuntimeError("Open3D couldn't write " + path)
         bb = mesh.get_axis_aligned_bounding_box().get_extent()
-        return {"triangles": len(mesh.triangles), "size_mm": [round(float(x), 1) for x in bb]}
+        return {"triangles": len(mesh.triangles), "size_mm": [round(float(x), 1) for x in bb],
+                "watertight": __import__("mesher").edge_report(mesh) == 0}

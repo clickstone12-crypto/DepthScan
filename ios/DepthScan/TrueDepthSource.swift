@@ -148,6 +148,19 @@ final class TrueDepthSource: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         }
 
         frameIndex += 1
+        // Every few frames, send iOS's lens-distortion table so the server can straighten
+        // the depth map (without it, flat surfaces bow toward the edges).
+        var distortion: [String: Any]?
+        if frameIndex % 15 == 1, let cal = depthData.cameraCalibrationData,
+           let table = cal.lensDistortionLookupTable {
+            let values: [Double] = table.withUnsafeBytes { raw in
+                raw.bindMemory(to: Float32.self).map { Double($0) }
+            }
+            let c = cal.lensDistortionCenter
+            let ref = cal.intrinsicMatrixReferenceDimensions
+            distortion = ["table": values, "center": [Double(c.x), Double(c.y)],
+                          "ref": [Double(ref.width), Double(ref.height)]]
+        }
         var header: [String: Any] = [
             "type": "frame", "mode": "truedepth", "index": frameIndex,
             "width": depth.width, "height": depth.height,
@@ -157,6 +170,7 @@ final class TrueDepthSource: NSObject, AVCaptureDataOutputSynchronizerDelegate {
             "t": CMTimeGetSeconds(sd.timestamp),
         ]
         if let imu = imu { header["imu"] = imu }
+        if let distortion = distortion { header["distortion"] = distortion }
         if let packet = Packet.make(header: header, depth: depth.data, jpeg: jpeg) {
             deliver?(packet)
         }

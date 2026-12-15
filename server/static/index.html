@@ -235,6 +235,11 @@ details summary { cursor: pointer; font: 500 14px var(--display); letter-spacing
         <div id="hint">Drag to orbit · right-drag or two fingers to pan · scroll or pinch to zoom</div>
       </div>
       <div class="screenrow">
+        <button class="btn primary" id="closeMesh">Smooth + close mesh</button>
+        <label class="key cyan" id="showMeshKey" style="min-width:90px"><input type="checkbox" id="showMesh"><i class="neon"></i><span>Show mesh</span></label>
+        <label class="key amber" style="min-width:90px"><input type="checkbox" id="cutTable" checked><i class="neon"></i><span>Cut table</span></label>
+      </div>
+      <div class="screenrow">
         <button class="btn" id="follow">Phone's view: off</button>
         <button class="btn" id="recenter">Recenter</button>
         <button class="btn" id="pause">Pause</button>
@@ -292,6 +297,13 @@ details summary { cursor: pointer; font: 500 14px var(--display); letter-spacing
 
       <section class="box">
         <h2><span>Export</span><span class="dymo">mm · Z up</span></h2>
+        <div class="row" style="margin-bottom:12px">
+          <span class="lbl">Export</span>
+          <select id="which" style="flex:1">
+            <option value="closed">Smoothed, closed mesh</option>
+            <option value="raw">Raw scan (as fused)</option>
+          </select>
+        </div>
         <div class="row">
           <button class="btn primary" data-fmt="stl">STL</button>
           <button class="btn" data-fmt="obj">OBJ</button>
@@ -321,8 +333,8 @@ details summary { cursor: pointer; font: 500 14px var(--display); letter-spacing
       <section class="box">
         <details>
           <summary>Advanced</summary>
-          <div class="row gap"><button class="btn careful" id="recal">Relearn gyro alignment</button></div>
-          <p class="note">Only needed if tracking gets worse after an iOS update or if you switch phones.</p>
+          <div class="row gap"><button class="btn careful" id="recal">Relearn gyro + depth correction</button></div>
+          <p class="note">Only needed if tracking or flatness gets worse after an iOS update, or if you switch phones.</p>
         </details>
       </section>
 
@@ -360,9 +372,16 @@ scene.add(world);
 const grid = new THREE.GridHelper(1, 20, 0x2c6470, 0x14363d);
 scene.add(grid);
 
+// Lights for the closed mesh (points don't need them)
+scene.add(new THREE.HemisphereLight(0xdff9ff, 0x26271f, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 1.1); sun.position.set(0.4, 1, 0.6); scene.add(sun);
+const meshGeom = new THREE.BufferGeometry();
+const meshObj = new THREE.Mesh(meshGeom, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, metalness: 0.0 }));
+meshObj.visible = false;
 const geom = new THREE.BufferGeometry();
 const cloud = new THREE.Points(geom, new THREE.PointsMaterial({ size: 0.0015, vertexColors: true }));
 world.add(cloud);
+world.add(meshObj);
 
 function makeFrustum(color) {
   // camera looks down +z, y down: a small pyramid with an "up" tick
@@ -440,6 +459,26 @@ function fitView() {
   camera.near = s.radius / 100; camera.far = s.radius * 100; camera.updateProjectionMatrix();
   grid.position.y = c.y - s.radius; grid.scale.setScalar(Math.max(s.radius * 4, 0.05));
   cloud.material.size = Math.max(s.radius / 120, 0.0008);
+}
+
+function setMesh(buf) {
+  const dv = new DataView(buf);
+  const nv = dv.getUint32(4, true), nt = dv.getUint32(8, true);
+  if (!nv) {   // cleared
+    meshGeom.deleteAttribute('position'); meshGeom.deleteAttribute('color'); meshGeom.setIndex(null);
+    $('showMesh').checked = false; meshObj.visible = false; cloud.visible = true;
+    return;
+  }
+  let off = 12;
+  const pos = new Float32Array(buf.slice(off, off + nv * 12)); off += nv * 12;
+  const col = new Uint8Array(buf.slice(off, off + nv * 3)); off += nv * 3;
+  const idx = new Uint32Array(buf.slice(off, off + nt * 12));
+  meshGeom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  meshGeom.setAttribute('color', new THREE.BufferAttribute(col, 3, true));
+  meshGeom.setIndex(new THREE.BufferAttribute(idx, 1));
+  meshGeom.computeVertexNormals();
+  $('showMesh').checked = true; meshObj.visible = true; cloud.visible = false;
+  $('closeMesh').disabled = false; $('closeMesh').textContent = 'Smooth + close mesh';
 }
 
 function setPoints(buf) {
@@ -565,8 +604,15 @@ $('clear').onclick = () => {
 let paused = false;
 $('pause').onclick = () => send({ cmd: 'pause', value: !paused });
 $('recenter').onclick = fitView;
-$('recal').onclick = () => { if (confirm('Forget the gyro alignment and relearn it during the next scan?')) send({ cmd: 'recalibrate' }); };
-document.querySelectorAll('[data-fmt]').forEach(b => b.onclick = () => send({ cmd: 'export', fmt: b.dataset.fmt, keepBiggest: $('biggest').checked }));
+$('recal').onclick = () => { if (confirm('Forget the gyro alignment and the learned depth correction, and relearn both while you scan?')) send({ cmd: 'recalibrate' }); };
+document.querySelectorAll('[data-fmt]').forEach(b => b.onclick = () => send({ cmd: 'export', fmt: b.dataset.fmt,
+  keepBiggest: $('biggest').checked, which: $('which').value }));
+$('closeMesh').onclick = () => {
+  $('closeMesh').disabled = true; $('closeMesh').textContent = 'Building…';
+  send({ cmd: 'close_mesh', cutTable: $('cutTable').checked, keepBiggest: $('biggest').checked });
+  setTimeout(() => { $('closeMesh').disabled = false; $('closeMesh').textContent = 'Smooth + close mesh'; }, 60000);
+};
+$('showMesh').onchange = () => { meshObj.visible = $('showMesh').checked; cloud.visible = !$('showMesh').checked; };
 
 // ---------- log ----------
 function addLog(msg, cls) {
@@ -642,6 +688,8 @@ function setStatus(s) {
     ['Processed', `${s.fps} fps · ${s.ms} ms/frame`],
     ['Skipped (server busy)', String(s.serverDropped)],
     ['Gyro', s.calib || '—'],
+    ['Lens', s.mode === 'truedepth' ? (s.lens || '—') : 'n/a'],
+    ['Depth correction', s.mode === 'truedepth' ? (s.bias || '—') : 'n/a'],
     ['Saved viewpoints', String(s.keyframes ?? 0)],
     ['Phone turning', `${s.speed || 0}°/s`],
   ];
@@ -668,6 +716,7 @@ function connect() {
     if (typeof ev.data !== 'string') {
       const tag = String.fromCharCode(...new Uint8Array(ev.data, 0, 4));
       if (tag === 'PTS0') setPoints(ev.data);
+      else if (tag === 'MSH0') setMesh(ev.data);
       else if (imgs[tag]) setImage(tag, ev.data);
       return;
     }

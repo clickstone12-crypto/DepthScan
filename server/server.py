@@ -23,6 +23,7 @@ import numpy as np
 from aiohttp import WSMsgType, web
 from PIL import Image
 
+import mesher
 from recon import MANUAL_UP, Reconstructor
 
 PORT = int(os.environ.get("DEPTHSCAN_PORT", "8765"))
@@ -33,7 +34,7 @@ RECORDINGS = os.path.join(HERE, "recordings")
 os.makedirs(SCANS, exist_ok=True)
 os.makedirs(RECORDINGS, exist_ok=True)
 # Keep the raw frames of the latest sessions so tracking problems can be replayed and debugged.
-KEEP_RECORDINGS = 5
+KEEP_RECORDINGS = 15
 MAX_RECORDING_FRAMES = 3000
 
 recon = Reconstructor(os.path.join(HERE, "calib.json"))
@@ -197,6 +198,8 @@ def status_msg():
     s.pop("calibratedNow", None)
     s.pop("restarted", None)
     s.pop("hint", None)
+    s.pop("biasLearned", None)
+    s["hasClosed"] = recon.closed is not None
     return json.dumps(s)
 
 
@@ -224,6 +227,9 @@ def worker():
                 how = {"gyro": "using the gyro", "keyframe": "from a saved viewpoint",
                        "search": "by searching the whole model"}[stats["how"]]
                 log(f"Tracking back {how}.")
+            if recon.stats.pop("biasLearned", False):
+                log("Learned this phone's depth error toward the image edges from flat surfaces; "
+                    "correcting it from now on (saved).")
             if stats.pop("calibratedNow", False):
                 recon.stats.pop("calibratedNow", None)
                 log("Gyro calibrated and saved. Tracking will use the gyro from now on.")
@@ -364,6 +370,7 @@ async def handle_command(cmd):
     if c == "reset":
         recon.reset()
         await broadcast(json.dumps({"type": "cleared"}))
+        await broadcast(b"MSH0" + bytes(8))
         log("Scan cleared")
     elif c == "pause":
         recon.paused = bool(cmd.get("value", not recon.paused))
@@ -376,7 +383,23 @@ async def handle_command(cmd):
         recon.up_choice = choice if choice in MANUAL_UP else "auto"
     elif c == "recalibrate":
         recon.gyro.forget()
-        log("Gyro calibration cleared. Scan something and move around it to relearn.")
+        recon.bias.forget()
+        log("Gyro alignment and depth correction cleared. They'll be relearned while you scan.")
+    elif c == "close_mesh":
+        log("Smoothing and closing the mesh… (can take 10–30 s)")
+        try:
+            closed, info = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: recon.build_closed(bool(cmd.get("cutTable", True)), bool(cmd.get("keepBiggest", True)),
+                                                 int(cmd.get("detail", 9))))
+        except Exception as e:
+            log(f"Couldn't build the closed mesh: {e}")
+            return
+        print("close_mesh", info, flush=True)
+        log(f"Closed mesh ready: {info['triangles']:,} triangles, "
+            f"{'watertight' if info['watertight'] else 'not fully watertight'}"
+            f"{', table cut off' if info['table_cut'] else ''}. Exports now use it unless you pick Raw.")
+        blob = await asyncio.get_running_loop().run_in_executor(None, mesher.preview_bytes, closed)
+        await broadcast(blob)
     elif c == "export":
         fmt = cmd.get("fmt", "stl").lower()
         if fmt not in ("stl", "obj", "ply"):
@@ -385,13 +408,15 @@ async def handle_command(cmd):
         path = os.path.join(SCANS, name)
         log(f"Building mesh for {name}…")
         try:
+            want_closed = cmd.get("which", "closed") == "closed" and recon.closed is not None
             info = await asyncio.get_running_loop().run_in_executor(
-                None, recon.export, path, bool(cmd.get("keepBiggest", True)))
+                None, lambda: recon.export(path, bool(cmd.get("keepBiggest", True)), want_closed))
         except Exception as e:
             log(f"Export failed: {e}")
             return
-        log(f"Saved {name}: {info['triangles']:,} triangles, "
-            f"{info['size_mm'][0]} × {info['size_mm'][1]} × {info['size_mm'][2]} mm")
+        log(f"Saved {name} ({'closed' if want_closed else 'raw'}): {info['triangles']:,} triangles, "
+            f"{info['size_mm'][0]} × {info['size_mm'][1]} × {info['size_mm'][2]} mm"
+            f"{', watertight' if info.get('watertight') else ''}")
         await broadcast(json.dumps({"type": "exported", "name": name, "url": f"/scans/{name}", **info}))
     await broadcast(status_msg())
 
