@@ -29,7 +29,12 @@ PORT = int(os.environ.get("DEPTHSCAN_PORT", "8765"))
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, "static")
 SCANS = os.path.join(HERE, "scans")
+RECORDINGS = os.path.join(HERE, "recordings")
 os.makedirs(SCANS, exist_ok=True)
+os.makedirs(RECORDINGS, exist_ok=True)
+# Keep the raw frames of the latest sessions so tracking problems can be replayed and debugged.
+KEEP_RECORDINGS = 5
+MAX_RECORDING_FRAMES = 3000
 
 recon = Reconstructor(os.path.join(HERE, "calib.json"))
 viewers = set()
@@ -173,6 +178,12 @@ def net_stats():
             "serverDropped": net["dropped"], "link": net["link"]}
 
 
+def range_msg():
+    """Tells the phone which depths matter, so it can skip sending the rest."""
+    return json.dumps({"type": "range", **{m: [recon.params(m)["depth_min"], recon.params(m)["depth_max"]]
+                                          for m in ("truedepth", "lidar")}})
+
+
 def status_msg():
     s = dict(recon.stats)
     T, T_good = recon.poses()
@@ -238,13 +249,43 @@ async def index(request):
                             headers={"Cache-Control": "no-cache"})
 
 
+class Recorder:
+    """Appends each raw frame packet (UInt32 LE length + bytes) to recordings/*.dsrec."""
+
+    def __init__(self):
+        self.f = None
+        self.count = 0
+
+    def write(self, data):
+        if self.count >= MAX_RECORDING_FRAMES:
+            return
+        if self.f is None:
+            old = sorted(n for n in os.listdir(RECORDINGS) if n.endswith(".dsrec"))
+            for n in old[:max(0, len(old) - KEEP_RECORDINGS + 1)]:
+                try:
+                    os.remove(os.path.join(RECORDINGS, n))
+                except OSError:
+                    pass
+            self.f = open(os.path.join(RECORDINGS, f"session_{datetime.now():%Y%m%d_%H%M%S}.dsrec"), "ab")
+        self.f.write(struct.pack("<I", len(data)) + data)
+        self.count += 1
+
+    def close(self):
+        if self.f:
+            self.f.close()
+        self.f = None
+        self.count = 0
+
+
 async def phone_ws(request):
     ws = web.WebSocketResponse(max_msg_size=32 * 1024 * 1024, heartbeat=10)
     await ws.prepare(request)
+    rec = Recorder()
     phones.add(ws)
     link = request.query.get("link", "wifi")
     net["link"] = link
     log(f"Phone connected from {request.remote}" + (" (USB cable via laptop)" if link == "usb" else ""))
+    await ws.send_str(range_msg())
     await broadcast(status_msg())
     try:
         async for msg in ws:
@@ -254,6 +295,7 @@ async def phone_ws(request):
                 except Exception as e:
                     log(f"Bad frame: {e!r}")
                     continue
+                rec.write(msg.data)
                 net["times"].append(time.time())
                 net["bytes"].append(len(msg.data))
                 with latest_cv:
@@ -271,11 +313,13 @@ async def phone_ws(request):
                     log(data.get("msg", ""), source="phone")
                 elif kind == "start":
                     net["dropped"] = 0
+                    rec.close()          # one recording per scan
                     log(f"Phone started scanning ({data.get('mode')}, {data.get('quality', '')})",
                         source="phone")
                 elif kind == "stop":
                     log("Phone stopped scanning", source="phone")
     finally:
+        rec.close()
         phones.discard(ws)
         if not phones:
             net["link"] = None
@@ -314,6 +358,7 @@ async def handle_command(cmd):
         log("Paused: tracking only, nothing added" if recon.paused else "Resumed")
     elif c == "settings":
         recon.set_settings(cmd.get("mode", "truedepth"), cmd.get("values", {}))
+        await _send_all(phones, range_msg())
     elif c == "up":
         choice = cmd.get("value", "auto")
         recon.up_choice = choice if choice in MANUAL_UP else "auto"

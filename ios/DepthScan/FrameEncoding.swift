@@ -24,8 +24,11 @@ enum Packet {
 }
 
 enum DepthConvert {
-    /// Depth is sent as UInt16 in tenths of a millimeter (max 6.5 m). 0 means "no data".
-    static let unitsPerMeter: Float = 10000
+    /// Depth is sent as UInt16 in steps of 1/unitsPerMeter meters. 0 means "no data".
+    /// TrueDepth uses 0.5 mm steps and LiDAR 1 mm: finer than either sensor's noise,
+    /// but coarse enough to compress well.
+    static let trueDepthUnits: Float = 2000
+    static let lidarUnits: Float = 1000
 
     struct Encoded {
         let data: Data
@@ -37,10 +40,16 @@ enum DepthConvert {
     /// Converts a Float32 depth map in meters to UInt16, stores each pixel as the
     /// difference from its left neighbor (smooth surfaces turn into lots of small
     /// numbers) and DEFLATE-compresses it. Usually 3-5x smaller than raw.
-    /// Pixels with confidence below `minConfidence` (LiDAR only) are zeroed.
+    /// Pixels with confidence below `minConfidence` (LiDAR only) are zeroed, and so is
+    /// anything outside `range` (meters): the server would ignore it anyway, and runs of
+    /// zeros cost almost nothing to send.
     static func encode(_ buf: CVPixelBuffer,
+                       unitsPerMeter: Float,
+                       range: ClosedRange<Float>? = nil,
                        confidence: CVPixelBuffer? = nil,
                        minConfidence: UInt8 = 0) -> Encoded {
+        let lo = range?.lowerBound ?? 0
+        let hi = range?.upperBound ?? .greatestFiniteMagnitude
         CVPixelBufferLockBaseAddress(buf, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
         if let c = confidence { CVPixelBufferLockBaseAddress(c, .readOnly) }
@@ -70,7 +79,7 @@ enum DepthConvert {
                 for x in 0..<w {
                     var v: UInt16 = 0
                     let d = row[x]
-                    if d.isFinite && d > 0 {
+                    if d.isFinite && d > 0 && d >= lo && d <= hi {
                         let s = d * unitsPerMeter
                         if s < 65535 { v = UInt16(s) }
                     }
@@ -102,8 +111,11 @@ enum JPEG {
     private static let context = CIContext()
     private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 
-    /// Scales a camera frame to width x height and JPEG-encodes it.
+    /// Scales a camera frame to fit `width` x `height`, at most 320 wide (it's only
+    /// for the viewfinder and coloring the scan), and JPEG-encodes it.
     static func encode(_ pb: CVPixelBuffer, width: Int, height: Int, quality: CGFloat = 0.5) -> Data? {
+        var width = width, height = height
+        if width > 320 { height = height * 320 / width; width = 320 }
         let img = CIImage(cvPixelBuffer: pb)
         let sx = CGFloat(width) / img.extent.width
         let sy = CGFloat(height) / img.extent.height

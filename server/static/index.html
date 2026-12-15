@@ -364,8 +364,12 @@ function setStatus(s) {
   $('finder').className = t === 'ok' ? 'ok' : t === 'lost' ? 'lost' : '';
 
   const tooFast = s.mode === 'truedepth' && s.speed > 60;
+  const slowLink = s.phones && s.recvFps > 0 && s.recvFps < 5;
   const banner = $('banner');
-  if (t === 'lost') {
+  if (slowLink && t !== 'ok') {
+    banner.className = 'lost';
+    banner.textContent = `Only ${s.recvFps} frames/s arriving, too slow to track. Turn off Full resolution, or use Wi-Fi or the USB cable.`;
+  } else if (t === 'lost') {
     banner.className = 'lost';
     banner.textContent = s.aim && s.aim.deg >= 3
       ? `Tracking lost: aim back ~${s.aim.deg}° along the arrow, then line up with the cyan model`
@@ -374,6 +378,8 @@ function setStatus(s) {
     banner.className = 'warn'; banner.textContent = 'Nothing in range: move closer or raise "Farthest"';
   } else if (tooFast) {
     banner.className = 'warn'; banner.textContent = 'Slow down';
+  } else if (slowLink) {
+    banner.className = 'warn'; banner.textContent = `Only ${s.recvFps} frames/s arriving: move slowly, or use Fast mode / Wi-Fi / USB`;
   } else { banner.className = ''; }
   drawAim(t === 'lost' ? s.aim : null);
 

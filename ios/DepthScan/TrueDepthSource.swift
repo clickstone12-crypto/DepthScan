@@ -17,6 +17,8 @@ final class TrueDepthSource: NSObject, AVCaptureDataOutputSynchronizerDelegate {
     var shouldCapture: (() -> Bool)?
     var deliver: ((Data) -> Void)?
     var onMessage: ((String) -> Void)?
+    /// Depth range the server cares about (meters), from the viewer's sliders.
+    var range: (() -> ClosedRange<Float>?)?
 
     static var isAvailable: Bool {
         AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) != nil
@@ -123,7 +125,8 @@ final class TrueDepthSource: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         if depthData.depthDataType != kCVPixelFormatType_DepthFloat32 {
             depthData = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         }
-        let depth = DepthConvert.encode(depthData.depthDataMap)
+        let depth = DepthConvert.encode(depthData.depthDataMap, unitsPerMeter: DepthConvert.trueDepthUnits,
+                                        range: range?())
         guard let jpeg = JPEG.encode(pixels, width: depth.width, height: depth.height) else { return }
 
         // Intrinsics are given for a reference size; scale them to the depth map.
@@ -149,7 +152,7 @@ final class TrueDepthSource: NSObject, AVCaptureDataOutputSynchronizerDelegate {
             "type": "frame", "mode": "truedepth", "index": frameIndex,
             "width": depth.width, "height": depth.height,
             "fx": fx, "fy": fy, "cx": cx, "cy": cy,
-            "depthScale": Double(DepthConvert.unitsPerMeter),
+            "depthScale": Double(DepthConvert.trueDepthUnits),
             "depthEncoding": depth.encoding,
             "t": CMTimeGetSeconds(sd.timestamp),
         ]

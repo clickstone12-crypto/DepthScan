@@ -11,3 +11,4 @@ ios/Payload/
 .DS_Store
 server/calib.json
 server/tether.json
+server/recordings/

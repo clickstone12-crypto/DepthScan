@@ -36,6 +36,8 @@ final class ScanController: ObservableObject {
     private var lastFrameTime: CFTimeInterval = 0
     private var minInterval: CFTimeInterval = 0.1
     private let haptic = UINotificationFeedbackGenerator()
+    /// Depth range per sensor from the server (meters); anything outside isn't sent.
+    private var ranges: [String: ClosedRange<Float>] = [:]
 
     init() {
         for l in [network, usb] as [FrameLink] {
@@ -61,6 +63,13 @@ final class ScanController: ObservableObject {
         lidar.shouldCapture = should
         lidar.deliver = deliver
         lidar.onMessage = message
+        trueDepth.range = { [weak self] in self?.range(for: "truedepth") }
+        lidar.range = { [weak self] in self?.range(for: "lidar") }
+    }
+
+    private func range(for mode: String) -> ClosedRange<Float>? {
+        lock.lock(); defer { lock.unlock() }
+        return ranges[mode]
     }
 
     private var currentLink: FrameLink {
@@ -107,8 +116,19 @@ final class ScanController: ObservableObject {
     private func handleServer(_ text: String) {
         guard let d = text.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-              obj["type"] as? String == "tracking",
-              let state = obj["state"] as? String else { return }
+              let type = obj["type"] as? String else { return }
+        if type == "range" {
+            // {"type":"range","truedepth":[min,max],"lidar":[min,max]}, with a little margin
+            lock.lock()
+            for mode in ["truedepth", "lidar"] {
+                if let r = obj[mode] as? [Double], r.count == 2, r[1] > r[0] {
+                    ranges[mode] = Float(max(r[0] - 0.02, 0))...Float(r[1] + 0.02)
+                }
+            }
+            lock.unlock()
+            return
+        }
+        guard type == "tracking", let state = obj["state"] as? String else { return }
         DispatchQueue.main.async {
             guard self.scanning, state != self.tracking else { return }
             self.tracking = state

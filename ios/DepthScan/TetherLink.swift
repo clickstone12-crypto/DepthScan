@@ -15,13 +15,15 @@ final class TetherLink: FrameLink {
     private var conn: NWConnection?
     private let lock = NSLock()
     private var _connected = false
-    private var _busy = false
+    private var _inFlight = 0
+    /// Two frames in flight hides the network round trip without letting a backlog build up.
+    private let maxInFlight = 2
 
     var onState: ((Bool, String) -> Void)?
     var onText: ((String) -> Void)?
 
     var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return _connected }
-    var isBusy: Bool { lock.lock(); defer { lock.unlock() }; return _busy }
+    var isBusy: Bool { lock.lock(); defer { lock.unlock() }; return _inFlight >= maxInFlight }
 
     func start() {
         close()
@@ -59,7 +61,7 @@ final class TetherLink: FrameLink {
         let c = conn
         conn = nil
         _connected = false
-        _busy = false
+        _inFlight = 0
         lock.unlock()
         c?.cancel()
     }
@@ -77,7 +79,7 @@ final class TetherLink: FrameLink {
             case .failed, .cancelled:
                 self.lock.lock()
                 let current = (c === self.conn)
-                if current { self.conn = nil; self._connected = false; self._busy = false }
+                if current { self.conn = nil; self._connected = false; self._inFlight = 0 }
                 self.lock.unlock()
                 if current { self.onState?(false, "Laptop disconnected. Waiting for it to come back…") }
             default:
@@ -122,12 +124,12 @@ final class TetherLink: FrameLink {
     @discardableResult
     func trySend(_ data: Data) -> Bool {
         lock.lock()
-        guard _connected, !_busy, let c = conn else { lock.unlock(); return false }
-        _busy = true
+        guard _connected, _inFlight < maxInFlight, let c = conn else { lock.unlock(); return false }
+        _inFlight += 1
         lock.unlock()
         c.send(content: TetherLink.frame(1, data), completion: .contentProcessed { [weak self] err in
             guard let self = self else { return }
-            self.lock.lock(); self._busy = false; self.lock.unlock()
+            self.lock.lock(); self._inFlight = max(0, self._inFlight - 1); self.lock.unlock()
             if let err = err { self.onState?(self.isConnected, "USB send failed: \(err.localizedDescription)") }
         })
         return true

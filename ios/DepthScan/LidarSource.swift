@@ -11,6 +11,8 @@ final class LidarSource: NSObject, ARSessionDelegate {
     var shouldCapture: (() -> Bool)?
     var deliver: ((Data) -> Void)?
     var onMessage: ((String) -> Void)?
+    /// Depth range the server cares about (meters), from the viewer's sliders.
+    var range: (() -> ClosedRange<Float>?)?
     /// ARConfidenceLevel raw value: 0 low, 1 medium, 2 high.
     var minConfidence: UInt8 = 2
 
@@ -40,7 +42,8 @@ final class LidarSource: NSObject, ARSessionDelegate {
         guard case .normal = frame.camera.trackingState else { return }
         guard shouldCapture?() == true, let sceneDepth = frame.sceneDepth else { return }
 
-        let depth = DepthConvert.encode(sceneDepth.depthMap,
+        let depth = DepthConvert.encode(sceneDepth.depthMap, unitsPerMeter: DepthConvert.lidarUnits,
+                                        range: range?(),
                                         confidence: sceneDepth.confidenceMap,
                                         minConfidence: minConfidence)
         guard let jpeg = JPEG.encode(frame.capturedImage, width: depth.width, height: depth.height) else { return }
@@ -62,7 +65,7 @@ final class LidarSource: NSObject, ARSessionDelegate {
             "width": depth.width, "height": depth.height,
             "fx": Double(K.columns.0.x) * sx, "fy": Double(K.columns.1.y) * sy,
             "cx": Double(K.columns.2.x) * sx, "cy": Double(K.columns.2.y) * sy,
-            "depthScale": Double(DepthConvert.unitsPerMeter),
+            "depthScale": Double(DepthConvert.lidarUnits),
             "depthEncoding": depth.encoding,
             "pose": pose,
             "t": frame.timestamp,

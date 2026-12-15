@@ -26,13 +26,15 @@ final class Streamer: NSObject, URLSessionWebSocketDelegate, FrameLink {
     private var task: URLSessionWebSocketTask?
     private let lock = NSLock()
     private var _connected = false
-    private var _busy = false
+    private var _inFlight = 0
+    /// Two frames in flight hides the network round trip without letting a backlog build up.
+    private let maxInFlight = 2
 
     var onState: ((Bool, String) -> Void)?
     var onText: ((String) -> Void)?
 
     var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return _connected }
-    var isBusy: Bool { lock.lock(); defer { lock.unlock() }; return _busy }
+    var isBusy: Bool { lock.lock(); defer { lock.unlock() }; return _inFlight >= maxInFlight }
 
     override init() {
         super.init()
@@ -74,7 +76,7 @@ final class Streamer: NSObject, URLSessionWebSocketDelegate, FrameLink {
         let t = task
         task = nil
         _connected = false
-        _busy = false
+        _inFlight = 0
         lock.unlock()
         t?.cancel(with: .goingAway, reason: nil)
     }
@@ -82,12 +84,12 @@ final class Streamer: NSObject, URLSessionWebSocketDelegate, FrameLink {
     @discardableResult
     func trySend(_ data: Data) -> Bool {
         lock.lock()
-        guard _connected, !_busy, let t = task else { lock.unlock(); return false }
-        _busy = true
+        guard _connected, _inFlight < maxInFlight, let t = task else { lock.unlock(); return false }
+        _inFlight += 1
         lock.unlock()
         t.send(.data(data)) { [weak self] err in
             guard let self = self else { return }
-            self.lock.lock(); self._busy = false; self.lock.unlock()
+            self.lock.lock(); self._inFlight = max(0, self._inFlight - 1); self.lock.unlock()
             if let err = err { self.onState?(self.isConnected, "Send failed: \(err.localizedDescription)") }
         }
         return true
@@ -111,7 +113,7 @@ final class Streamer: NSObject, URLSessionWebSocketDelegate, FrameLink {
                 if case .string(let s) = message { self.onText?(s) }
                 self.receive(t)
             case .failure(let e):
-                self.lock.lock(); self._connected = false; self._busy = false; self.lock.unlock()
+                self.lock.lock(); self._connected = false; self._inFlight = 0; self.lock.unlock()
                 self.onState?(false, Streamer.explain(e))
             }
         }
@@ -144,7 +146,7 @@ final class Streamer: NSObject, URLSessionWebSocketDelegate, FrameLink {
                     didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         lock.lock()
         let current = (webSocketTask === task)
-        if current { _connected = false; _busy = false }
+        if current { _connected = false; _inFlight = 0 }
         lock.unlock()
         if current { onState?(false, "Server closed the connection") }
     }

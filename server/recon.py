@@ -39,7 +39,7 @@ PRESETS = {
         "depth_max": 0.45,    # ignore anything farther than this (background)
         "trunc": 4.0,         # truncation distance, in voxels
         "odo_thr": 0.01,      # max point distance for ICP correspondences
-        "min_fitness": 0.5,   # share of in-range pixels that must match the model
+        "min_fitness": 0.6,   # share of overlapping pixels whose depth must agree with the model
         "max_jump": 0.03,     # a correction bigger than this counts as lost
     },
     "lidar": {
@@ -290,7 +290,9 @@ class Reconstructor:
             # Throw away depth outside the working range before anything else.
             d = depth_u16.copy()
             d[(d < p["depth_min"] * scale) | (d > p["depth_max"] * scale)] = 0
-            valid = int(np.count_nonzero(d))
+            self.input_depth = d
+            self.input_valid = d > 0
+            valid = int(np.count_nonzero(self.input_valid))
             self.valid_frac = valid / d.size
             self.stats["frames"] += 1
             if valid < 500:
@@ -342,6 +344,7 @@ class Reconstructor:
         self.model.synthesize_model_frame(
             self.raycast_frame, scale, p["depth_min"], p["depth_max"], p["trunc"], False)
         self.ray_pose = T.copy()
+        self.ray_valid = self.raycast_frame.get_data("depth").cpu().numpy()[..., 0] > 0
 
     def _lidar_pose(self, header):
         pose = header.get("pose")
@@ -378,7 +381,7 @@ class Reconstructor:
         return out
 
     def _try(self, guess, p, scale):
-        """ICP from one starting pose. Returns (ok, pose, fitness)."""
+        """ICP from one starting pose, then check the result. Returns (ok, pose, match)."""
         lost = self.stats["tracking"] == "lost"
         if self.ray_pose is None or not np.allclose(guess, self.ray_pose, atol=1e-6):
             self._raycast(guess, p, scale)
@@ -390,13 +393,32 @@ class Reconstructor:
         except Exception:
             return False, guess, 0.0
         delta = res.transformation.cpu().numpy()
-        # Open3D's fitness is inliers / all pixels; make it inliers / in-range pixels.
-        fitness = min(float(res.fitness) / max(self.valid_frac, 1e-6), 1.0)
-        need = p["min_fitness"] + (0.1 if lost else 0.0)
         jump = float(np.linalg.norm(delta[:3, 3]))
-        ok = (fitness >= need and jump <= p["max_jump"] * (3 if lost else 1)
-              and rot_angle(delta[:3, :3]) <= math.radians(25 if lost else 15))
-        return ok, guess @ delta, fitness
+        if jump > p["max_jump"] * (3 if lost else 1) or rot_angle(delta[:3, :3]) > math.radians(25 if lost else 15):
+            return False, guess, 0.0
+        T = guess @ delta
+        match, coverage = self._agreement(T, p, scale)
+        need = p["min_fitness"] + (0.1 if lost else 0.0)
+        return match >= need and coverage >= 0.3, T, match
+
+    def _agreement(self, T, p, scale):
+        """Render the model from T and compare with this frame's depth.
+
+        match: share of pixels (where both have a surface) whose depths agree within
+               the sensor's noise. coverage: share of this frame the model covers.
+        Doing this ourselves instead of trusting Open3D's ICP fitness, which drops
+        to ~0.4 on the iPhone 13's noisy TrueDepth even when the alignment is right."""
+        self._raycast(T, p, scale)
+        ray = self.raycast_frame.get_data("depth").cpu().numpy()[..., 0]
+        both = self.ray_valid & self.input_valid
+        n_both = int(np.count_nonzero(both))
+        n_in = max(int(np.count_nonzero(self.input_valid)), 1)
+        if n_both < 200:
+            return 0.0, n_both / n_in
+        din = self.input_depth[both].astype(np.float32)
+        diff = np.abs(din - ray[both]) / scale
+        tol = np.maximum(0.006, 0.025 * din / scale)      # ~6 mm, more when farther
+        return float(np.count_nonzero(diff < tol)) / n_both, n_both / n_in
 
     def _track(self, p, scale, A):
         if self.frame_id == 0 and self.stats["integrated"] == 0:
