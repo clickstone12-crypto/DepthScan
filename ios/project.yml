@@ -25,9 +25,10 @@ targets:
         LSRequiresIPhoneOS: true
         NSCameraUsageDescription: DepthScan uses the TrueDepth and LiDAR cameras to capture 3D scans.
         NSLocalNetworkUsageDescription: DepthScan sends depth frames to the DepthScan app running on your computer.
+        # Plain ws:// to the server's IP. Don't add NSAllowsLocalNetworking here:
+        # when it's present, iOS ignores NSAllowsArbitraryLoads and blocks raw IPs.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations:

@@ -9,8 +9,10 @@ import asyncio
 import io
 import json
 import os
+import shutil
 import socket
 import struct
+import subprocess
 import threading
 import time
 from datetime import datetime
@@ -101,6 +103,14 @@ def local_ips():
             ips.add(ip)
     except OSError:
         pass
+    # Tailscale address, if Tailscale is installed (works from anywhere, even off eduroam).
+    exe = shutil.which("tailscale")
+    if exe:
+        try:
+            out = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True, timeout=3).stdout
+            ips.update(line.strip() for line in out.splitlines() if line.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
     return sorted(ip for ip in ips if not ip.startswith("127."))
 
 
