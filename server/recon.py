@@ -505,6 +505,7 @@ class Reconstructor:
         self.T = np.eye(4)            # current best guess of the camera pose (camera -> world)
         self.T_good = np.eye(4)       # last pose where tracking worked
         self.A_good = None            # gyro attitude at that pose
+        self.q_good = None            # the same, as the phone's own quaternion (for its return-buzz)
         self.keyframes = []           # [(T, A)] spread over the scan, for relocalizing
         self.lidar_t0 = None
         self.t_good = None
@@ -653,6 +654,7 @@ class Reconstructor:
                 self.T = T
                 self.T_good = T
                 self.A_good = A
+                self.q_good = imu.get("q")
                 self.t_good = self.t_now
                 if n_obj:
                     self.pivot_depth = float(np.median(d_obj[d_obj > 0])) / scale

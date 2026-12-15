@@ -23,6 +23,10 @@ final class ScanController: ObservableObject {
     @Published var sentFrames = 0
     @Published var lastMessage = ""
     @Published var tracking = ""      // "ok" / "lost", from the server
+    /// Buzz back toward the last tracked view while lost (metal-detector style).
+    var guideBuzz = UserDefaults.standard.object(forKey: "guideBuzz") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(guideBuzz, forKey: "guideBuzz"); if !guideBuzz { guide.stop() } }
+    }
 
     let trueDepthAvailable = TrueDepthSource.isAvailable
     let lidarAvailable = LidarSource.isAvailable
@@ -36,6 +40,7 @@ final class ScanController: ObservableObject {
     private var lastFrameTime: CFTimeInterval = 0
     private var minInterval: CFTimeInterval = 0.1
     private let haptic = UINotificationFeedbackGenerator()
+    private let guide = ReturnGuide()
     /// Depth range per sensor from the server (meters); anything outside isn't sent.
     private var ranges: [String: ClosedRange<Float>] = [:]
 
@@ -46,7 +51,7 @@ final class ScanController: ObservableObject {
                 DispatchQueue.main.async {
                     self.connected = ok
                     self.status = text
-                    if !ok { self.tracking = "" }
+                    if !ok { self.tracking = ""; self.guide.stop() }
                 }
             }
             l.onText = { [weak self] text in self?.handleServer(text) }
@@ -102,6 +107,7 @@ final class ScanController: ObservableObject {
     }
 
     func stop() {
+        guide.stop()
         trueDepth.stop()
         lidar.stop()
         Motion.shared.stop()
@@ -133,6 +139,12 @@ final class ScanController: ObservableObject {
             guard self.scanning, state != self.tracking else { return }
             self.tracking = state
             self.haptic.notificationOccurred(state == "lost" ? .error : .success)
+            if state == "lost", self.guideBuzz, obj["guide"] as? Bool ?? false,
+               let q = obj["goodQ"] as? [Double] {
+                self.guide.start(towards: q)
+            } else {
+                self.guide.stop()
+            }
         }
     }
 

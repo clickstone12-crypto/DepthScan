@@ -242,7 +242,13 @@ def worker():
             post(status_msg())
             state = stats["tracking"]
             if state != last_state and state in ("ok", "lost"):
-                post(json.dumps({"type": "tracking", "state": state}), to_phones=True)
+                msg = {"type": "tracking", "state": state}
+                if state == "lost" and recon.q_good is not None:
+                    # The phone buzzes its way back to this attitude on its own, at full gyro
+                    # rate. Pointless when the object is the thing turning.
+                    msg["goodQ"] = recon.q_good
+                    msg["guide"] = not recon.object_moves
+                post(json.dumps(msg), to_phones=True)
                 last_state = state
             now = time.time()
             if now - last_points > 1.0:

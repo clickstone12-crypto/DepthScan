@@ -7,6 +7,7 @@ struct ContentView: View {
     @AppStorage("mode") private var modeRaw = ScanMode.trueDepth.rawValue
     @AppStorage("fps") private var fps = 10.0
     @AppStorage("detail") private var detail = false
+    @AppStorage("guideBuzz") private var guideBuzz = true
 
     private var mode: ScanMode { ScanMode(rawValue: modeRaw) ?? .trueDepth }
     private var link: LinkKind { LinkKind(rawValue: linkRaw) ?? .network }
@@ -124,6 +125,11 @@ struct ContentView: View {
                 }
             }
 
+            PushKey(title: "Buzz me back when lost", lit: guideBuzz, neon: Theme.screen) {
+                guideBuzz.toggle()
+                scan.guideBuzz = guideBuzz
+            }
+
             HStack(spacing: 10) {
                 Stamp("Frame rate")
                 Spacer()
@@ -164,6 +170,7 @@ struct ContentView: View {
         Module(title: "Tips") {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Watch the viewer on your laptop or iPad. The phone buzzes when tracking is lost and again when it's back.")
+                Text("While lost, it taps like a metal detector: faster and stronger as you turn back toward the last spot that tracked, slow and faint when you're far off. A quick steady tick means you're pointed right; hold there.")
                 Text("Keep the object still and move the phone slowly around it, 20–40 cm away. Tilt up and down too.")
                 Text("Matte surfaces scan best; glass and shiny metal won't show up.")
             }

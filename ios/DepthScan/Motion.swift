@@ -20,6 +20,12 @@ final class Motion {
         manager.stopDeviceMotionUpdates()
     }
 
+    /// Current attitude as (x, y, z, w), for the return-to-tracking buzz.
+    func attitude() -> (Double, Double, Double, Double)? {
+        guard let q = manager.deviceMotion?.attitude.quaternion else { return nil }
+        return (q.x, q.y, q.z, q.w)
+    }
+
     /// Latest reading for the frame header, or nil if the gyro isn't running yet.
     func snapshot() -> [String: Any]? {
         guard let m = manager.deviceMotion else { return nil }
