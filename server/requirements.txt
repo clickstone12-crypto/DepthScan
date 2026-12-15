@@ -1,0 +1,4 @@
+aiohttp>=3.9
+numpy
+open3d>=0.18
+pillow
