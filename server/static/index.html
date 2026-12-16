@@ -5,10 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#26271f">
+<!-- The page is already dark. Tell dark-mode extensions to leave it alone; they
+     rewrite the stylesheet and paint over the 3D view and viewfinder. -->
+<meta name="color-scheme" content="dark only">
+<meta name="darkreader-lock">
 <title>DepthScan</title>
 <link rel="icon" href="static/icon.svg">
 <link rel="stylesheet" href="static/fonts.css">
 <style>
+:root { color-scheme: dark only; }
 /* Stonewall asset pack: an industrial instrument panel. Olive steel, glowing cyan screens,
    stamped labels, rivets, keycap buttons, panel lamps. Single dark theme on purpose. */
 :root {
